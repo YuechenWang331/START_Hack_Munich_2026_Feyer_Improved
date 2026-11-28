@@ -231,8 +231,23 @@ def evaluate_with_tape(parameters, groups, output_indices, varying_columns=None,
         constant = batch_size > 1 and not varies
         rows_in = 1 if constant else batch_size
         inputs = parameters[:rows_in, indices]
+        if rows_in > 1 and varying_columns is not None:
+            # Input columns that are the same at every frequency are passed with one row, so the
+            # component law evaluates the frequency-independent part once (NumPy broadcasting).
+            steady = cache.get("steady")
+            if steady is None:
+                varying = np.asarray(varying_columns)
+                steady = cache["steady"] = [not bool(_np.isin(indices[:, col], varying).any())
+                                            for col in range(width)]
+            if any(steady):
+                first = parameters[:1, indices]
+                columns = [first[..., col] if steady[col] else inputs[..., col] for col in range(width)]
+            else:
+                columns = None
+        else:
+            columns = None
         if not active:
-            outputs = function(tuple(np.moveaxis(inputs, -1, 0)))
+            outputs = function(tuple(columns) if columns is not None else tuple(np.moveaxis(inputs, -1, 0)))
             values = np.stack([np.broadcast_to(x, (rows_in, count)) for x in outputs], axis=-1)
             if by_output:
                 coefficients[selected] = values[:, local_rows, local_columns].T
@@ -244,9 +259,9 @@ def evaluate_with_tape(parameters, groups, output_indices, varying_columns=None,
         if prepared is None:
             prepared = cache[key] = _prepare_tape(indices, active, writes_by_column, selected, rows_in, width_params)
         basis, scatter = prepared
-        dual_inputs = [inputs[..., col] for col in range(width)]
+        dual_inputs = list(columns) if columns is not None else [inputs[..., col] for col in range(width)]
         for slot, col in enumerate(active):
-            dual_inputs[col] = _Dual(inputs[..., col], basis[:, slot])
+            dual_inputs[col] = _Dual(dual_inputs[col], basis[:, slot])
         outputs = function(dual_inputs)
         values = np.stack([np.broadcast_to(o.value if isinstance(o, _Dual) else o, (rows_in, count))
                            for o in outputs], axis=-1)
