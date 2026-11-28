@@ -13,7 +13,8 @@ ELITE, was measured at 0.098 s that way with its own JAX-free harness).
 | Our first submission (judged, Xeon) | 3.51 s |
 | Winner, judged (Xeon 8468, 1 core) | 0.098 s |
 | Now, official `benchmark.py` (Apple M4) | 0.57 s |
-| Now, NumPy harness `benchmark_fast.py` (Apple M4, before the 29 Nov changes) | 0.108 s |
+| Now, NumPy harness `benchmark_fast.py` (Apple M4) | 0.083 s |
+| Winner's harness on the same Apple M4 (its C kernel is x86-64 Linux only, so it falls back to SciPy there) | ~0.098 s |
 
 Head to head on one Linux x86-64 core (same architecture as the judges' machine), first runs of
 fresh processes, alternating, medians of 10, both harnesses `PASS`:
@@ -21,10 +22,13 @@ fresh processes, alternating, medians of 10, both harnesses `PASS`:
 | Phase | Winner (`benchmark_native.py`) | Ours (`benchmark_fast.py`) |
 |---|---:|---:|
 | Imports | 46 ms | 46 ms |
-| Build | 9 ms | 19 ms |
-| Forward | 29 ms | 32 ms |
-| Gradient | 8 ms | 13 ms |
-| **Complete first run** | **94 ms** | **111 ms** (was 146 ms on 28 Nov) |
+| Build | 9 ms | 17.5 ms |
+| Forward | 28 ms | 32 ms |
+| Gradient | 7 ms | 6 ms |
+| **Complete first run** | **94 ms** | **102 ms** (111 ms earlier on 28 Nov, 146 ms before that) |
+
+On the Apple M4 (runs of `tools/run_benchmarks.sh`): imports 42 ms, build 15 ms, forward 19 ms,
+gradient 6 ms, complete first run 83 ms.
 
 All runs print `PASS`: all 101 frequencies, all 193 variables, float64, max |Δ ln sensitivity| 5.4e-6
 (limit 1e-5), gradient checked against finite differences. Machines differ, so compare with the
@@ -104,6 +108,9 @@ python tools/check_paths.py                 # new vs old engine route, 8 setups
 | 3 | Gradient | Hand-written adjoint that reuses the forward LU factors; λ = α·conj(w) when it holds; component derivatives recorded with dual numbers during the forward pass | 4.34 s → 10 ms |
 | 4 | Build | No JAX or SciPy in the build, symbolic analysis in C (27 → 1.4 ms), no `np.unique` (it loads `numpy.ma`) | 1.05 s → 30 ms |
 | 5 | Forward + gradient | Direct slot gather: a source table built once maps component outputs straight to matrix slots, instead of building and copying a 4.3 MB table per pass | sandbox: 82 → 70 ms per first run |
+| 6 | Forward + gradient | Slot values are written straight into the LU storage; derivative partials are read in place by the C kernel; only the matrix slots the gradient reads get a cotangent, in one fused product | Linux: forward 32 → 28.5 ms, gradient 13 → 10.9 ms |
+| 7 | Gradient | The second adjoint solve (noise) is done in the forward pass, whose result it only needs; the gradient just scales it | Linux: gradient 10.9 → 6.0 ms (forward +3 ms) |
+| 8 | Forward | Component inputs that are the same at every frequency are passed once and broadcast, so their part of the formulas is evaluated once (bitwise identical) | component evaluation 6.1 → 5.5 ms (warm) |
 
 The physics is untouched: same component laws, same linear system (I − S)·a = b, same noise model, float64.
 
@@ -127,7 +134,8 @@ After the event we compared our code with [ALT CONTROL ELITE's repository](https
 and adopted three of its ideas in our own code: keeping the starting signal and noise matrices as
 non-zero positions instead of dense arrays, doing the sideband expansion of the build on Python
 lists, and the start-up measures in `benchmark_fast.py` (no garbage collection during imports, no
-NumPy docstring modules, `numpy.linalg` loaded on use; `--plain` turns them off).
+NumPy docstring modules, `numpy.linalg` loaded on use; `--plain` turns them off). Later we also
+moved the noise part of the adjoint into the forward pass, as their reverse pass does (change 7).
 
 ## Lessons from the first attempt
 
@@ -138,7 +146,10 @@ backward pass refactorised every matrix, and component derivatives were rebuilt 
 
 ## Open questions
 
-- The remaining gap to the winner is mostly the build (~10 ms) and the gradient (~4 ms).
+- The remaining gap to the winner on Linux (~8 ms) is mostly the build: about 5 ms of planning
+  (ordering, slot tables) that the winner does inside its C kernel, plus many small NumPy calls.
+- Tried without gain: a Markowitz pivot order (more fill: 4,718 vs 4,621 entries), solving two
+  right-hand sides in one pass, glibc malloc tunables.
 - Timings on a single Xeon-like core, for a fair comparison with the leaderboard.
 
 ## Background
