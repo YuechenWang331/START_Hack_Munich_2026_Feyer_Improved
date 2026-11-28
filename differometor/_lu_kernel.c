@@ -501,34 +501,36 @@ t0: PyBuffer_Release(&b_out);
  *   values[from_base[k]]   = base[k]
  *   sources[j] = values[scaled[j]];  values[scaled[j]] *= -carrier[picks[j]]
  *   values[r] = conj(values[r]) for r in conj_rows
+ *   (every target t is stored in row row_map[t] of values)
  * ------------------------------------------------------------------------------------------ */
 static PyObject *slot_forward(PyObject *self, PyObject *args) {
-    PyObject *o[11];
+    PyObject *o[12];
     Py_ssize_t F;
-    if (!PyArg_ParseTuple(args, "OnOOOOOOOOOO", &o[0], &F, &o[1], &o[2], &o[3], &o[4], &o[5], &o[6], &o[7],
-                          &o[8], &o[9], &o[10])) return NULL;
-    Py_buffer b[11];
-    const int writable[11] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0};
-    const int item[11] = {16, 8, 8, 16, 8, 16, 8, 8, 16, 16, 8};
-    const char *names[11] = {"values", "from_output", "output_index", "coef", "from_base", "base", "scaled",
-                             "picks", "carrier", "sources", "conj_rows"};
+    if (!PyArg_ParseTuple(args, "OnOOOOOOOOOOO", &o[0], &F, &o[1], &o[2], &o[3], &o[4], &o[5], &o[6], &o[7],
+                          &o[8], &o[9], &o[10], &o[11])) return NULL;
+    Py_buffer b[12];
+    const int writable[12] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0};
+    const int item[12] = {16, 8, 8, 16, 8, 16, 8, 8, 16, 16, 8, 8};
+    const char *names[12] = {"values", "from_output", "output_index", "coef", "from_base", "base", "scaled",
+                             "picks", "carrier", "sources", "conj_rows", "row_map"};
     int got = 0;
-    for (; got < 11; got++)
+    for (; got < 12; got++)
         if (get_buffer(o[got], &b[got], writable[got], item[got], names[got])) break;
-    if (got == 11) {
+    if (got == 12) {
         double *values = b[0].buf, *sources = b[9].buf;
         const int64_t *fo = b[1].buf, *oi = b[2].buf, *fb = b[4].buf, *sc = b[6].buf, *pk = b[7].buf, *cr = b[10].buf;
+        const int64_t *rm = b[11].buf; /* target -> row of values */
         const double *coef = b[3].buf, *base = b[5].buf, *car = b[8].buf;
         Py_ssize_t no = b[1].len / 8, nb = b[4].len / 8, ns = b[6].len / 8, nc = b[10].len / 8;
         Py_BEGIN_ALLOW_THREADS
         for (Py_ssize_t k = 0; k < no; k++)
-            memcpy(values + 2 * fo[k] * F, coef + 2 * oi[k] * F, (size_t)(2 * F) * sizeof(double));
+            memcpy(values + 2 * rm[fo[k]] * F, coef + 2 * oi[k] * F, (size_t)(2 * F) * sizeof(double));
         for (Py_ssize_t k = 0; k < nb; k++) {
-            double *row = values + 2 * fb[k] * F;
+            double *row = values + 2 * rm[fb[k]] * F;
             for (Py_ssize_t f = 0; f < F; f++) { row[2 * f] = base[2 * k]; row[2 * f + 1] = base[2 * k + 1]; }
         }
         for (Py_ssize_t j = 0; j < ns; j++) {
-            double *row = values + 2 * sc[j] * F, *src = sources + 2 * j * F;
+            double *row = values + 2 * rm[sc[j]] * F, *src = sources + 2 * j * F;
             memcpy(src, row, (size_t)(2 * F) * sizeof(double));
             double mr = -car[2 * pk[j]], mi = -car[2 * pk[j] + 1];
             for (Py_ssize_t f = 0; f < F; f++) {
@@ -538,7 +540,7 @@ static PyObject *slot_forward(PyObject *self, PyObject *args) {
             }
         }
         for (Py_ssize_t k = 0; k < nc; k++) {
-            double *row = values + 2 * cr[k] * F;
+            double *row = values + 2 * rm[cr[k]] * F;
             for (Py_ssize_t f = 0; f < F; f++) row[2 * f + 1] = -row[2 * f + 1];
         }
         Py_END_ALLOW_THREADS
@@ -548,7 +550,93 @@ static PyObject *slot_forward(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* ------------------------------------------------------------------------------------------
+ * tape_add_strided(out, Fr, rows, row_idx, flat, address, n_active, rows_in, W, sa, si, sw, is_complex)
+ *   As tape_add, reading the partial derivatives in place from a strided array at `address`
+ *   (strides sa, si, sw in bytes; real float64 or complex128), so no contiguous copy is made.
+ *   The caller keeps that array alive during the call.
+ * ------------------------------------------------------------------------------------------ */
+static PyObject *tape_add_strided(PyObject *self, PyObject *args) {
+    PyObject *o_out, *o_rows, *o_idx, *o_flat;
+    Py_ssize_t Fr, address, n_active, rows_in, W, sa, si, sw;
+    int is_complex;
+    if (!PyArg_ParseTuple(args, "OnOOOnnnnnnni", &o_out, &Fr, &o_rows, &o_idx, &o_flat, &address,
+                          &n_active, &rows_in, &W, &sa, &si, &sw, &is_complex)) return NULL;
+    Py_buffer b_out, b_rows, b_idx, b_flat;
+    if (get_buffer(o_out, &b_out, 1, 8, "out")) return NULL;
+    if (get_buffer(o_rows, &b_rows, 0, 16, "rows")) goto u0;
+    if (get_buffer(o_idx, &b_idx, 0, 8, "row_idx")) goto u1;
+    if (get_buffer(o_flat, &b_flat, 0, 8, "flat")) goto u2;
+    {
+        double *out = (double *)b_out.buf;
+        const double *rows = b_rows.buf;
+        const int64_t *idx = b_idx.buf, *flat = b_flat.buf;
+        const char *base = (const char *)address;
+        Py_BEGIN_ALLOW_THREADS
+        Py_ssize_t k = 0;
+        for (Py_ssize_t a = 0; a < n_active; a++)
+            for (Py_ssize_t i = 0; i < rows_in; i++)
+                for (Py_ssize_t w = 0; w < W; w++, k++) {
+                    const double *g = rows + 2 * (idx[w] * Fr + i);
+                    const double *p = (const double *)(base + a * sa + i * si + w * sw);
+                    out[flat[k]] += is_complex ? g[0] * p[0] - g[1] * p[1] : g[0] * p[0];
+                }
+        Py_END_ALLOW_THREADS
+    }
+    PyBuffer_Release(&b_flat);
+u2: PyBuffer_Release(&b_idx);
+u1: PyBuffer_Release(&b_rows);
+u0: PyBuffer_Release(&b_out);
+    if (PyErr_Occurred()) return NULL;
+    Py_RETURN_NONE;
+}
+
+/* ------------------------------------------------------------------------------------------
+ * pair_products_sel(out, F, sel, rows, cols, w, z)
+ *   out[sel[k]] = -conj(w[rows[k]]) * z[cols[k]]  (rows of F values): the signal-matrix
+ *   cotangent when lam = alpha * conj(w), with z = alpha * x + q, for the selected slots only.
+ * ------------------------------------------------------------------------------------------ */
+static PyObject *pair_products_sel(PyObject *self, PyObject *args) {
+    PyObject *o_out, *o_sel, *o_r, *o_c, *o_w, *o_z;
+    Py_ssize_t F;
+    if (!PyArg_ParseTuple(args, "OnOOOOO", &o_out, &F, &o_sel, &o_r, &o_c, &o_w, &o_z)) return NULL;
+    Py_buffer b_out, b_sel, b_r, b_c, b_w, b_z;
+    if (get_buffer(o_out, &b_out, 1, 16, "out")) return NULL;
+    if (get_buffer(o_sel, &b_sel, 0, 8, "sel")) goto v0;
+    if (get_buffer(o_r, &b_r, 0, 8, "rows")) goto v1;
+    if (get_buffer(o_c, &b_c, 0, 8, "cols")) goto v2;
+    if (get_buffer(o_w, &b_w, 0, 16, "w")) goto v3;
+    if (get_buffer(o_z, &b_z, 0, 16, "z")) goto v4;
+    {
+        double *out = (double *)b_out.buf;
+        const int64_t *sel = b_sel.buf, *rows = b_r.buf, *cols = b_c.buf;
+        const double *w = b_w.buf, *z = b_z.buf;
+        Py_ssize_t n = b_sel.len / 8;
+        Py_BEGIN_ALLOW_THREADS
+        for (Py_ssize_t k = 0; k < n; k++) {
+            const double *wv = w + 2 * rows[k] * F, *zv = z + 2 * cols[k] * F;
+            double *o = out + 2 * sel[k] * F;
+            for (Py_ssize_t f = 0; f < F; f++) {
+                double wr = wv[2 * f], wi = -wv[2 * f + 1], zr = zv[2 * f], zi = zv[2 * f + 1];
+                o[2 * f] = -(wr * zr - wi * zi);
+                o[2 * f + 1] = -(wr * zi + wi * zr);
+            }
+        }
+        Py_END_ALLOW_THREADS
+    }
+    PyBuffer_Release(&b_z);
+v4: PyBuffer_Release(&b_w);
+v3: PyBuffer_Release(&b_c);
+v2: PyBuffer_Release(&b_r);
+v1: PyBuffer_Release(&b_sel);
+v0: PyBuffer_Release(&b_out);
+    if (PyErr_Occurred()) return NULL;
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
+    {"pair_products_sel", pair_products_sel, METH_VARARGS, "Signal-matrix cotangent for selected slots when lam = alpha conj(w)."},
+    {"tape_add_strided", tape_add_strided, METH_VARARGS, "tape_add reading strided partial derivatives in place."},
     {"slot_forward", slot_forward, METH_VARARGS, "Matrix slot values from component outputs (gather, carrier scaling, conjugates)."},
     {"tape_add", tape_add, METH_VARARGS, "Accumulate one derivative-tape entry into a gradient."},
     {"slot_reverse", slot_reverse, METH_VARARGS, "Reverse of the slot gather (conjugates, carrier scaling)."},

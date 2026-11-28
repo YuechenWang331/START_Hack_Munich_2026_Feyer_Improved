@@ -16,6 +16,8 @@ from itertools import count
 
 import numpy as np
 
+from differometor import _np
+
 from differometor.components import UNIT_VACUUM, H_PLANCK, F0
 from differometor import host_components as _host
 
@@ -151,6 +153,16 @@ class _SignalGather:
         self.from_base = np.flatnonzero(source < 0)
         self.base = plan.signal_base[entries[self.from_base]][:, None]
         self.base_values = np.ascontiguousarray(self.base[:, 0], dtype=np.complex128)
+        self.identity_rows = np.arange(self.count, dtype=np.int64)
+        # Rows of a factor-storage buffer: matrix slots go straight to the LU's input slots, the
+        # right-hand-side targets to extra rows after the LU storage (see forward_into).
+        lu = plan.static_lu
+        self.factor_rows = np.concatenate((np.asarray(lu.input_slots, dtype=np.int64),
+                                           lu.slots + np.arange(self.count - self.nnz, dtype=np.int64)))
+        self.factor_slots = lu.slots
+        self.system_rows = np.asarray(plan.system_rows, dtype=np.int64)
+        self.system_columns = np.asarray(plan.system_columns, dtype=np.int64)
+        self._needed = None
         self.from_output = self.from_output.astype(np.int64)
         self.output_index = np.ascontiguousarray(self.output_index, dtype=np.int64)
         self.from_base = self.from_base.astype(np.int64)
@@ -174,7 +186,8 @@ class _SignalGather:
             sources = np.empty((self.scaled.size, frequency_count), dtype=np.complex128)
             kernel(values, frequency_count, self.from_output, self.output_index, coefficients,
                    self.from_base, self.base_values, self.scaled, self.picks,
-                   np.ascontiguousarray(carrier, dtype=np.complex128), sources, self.conjugate)
+                   np.ascontiguousarray(carrier, dtype=np.complex128), sources, self.conjugate,
+                   self.identity_rows)
             return values, sources
         values[self.from_output] = coefficients[self.output_index]  # coefficients: (outputs, F)
         values[self.from_base] = self.base
@@ -182,6 +195,36 @@ class _SignalGather:
         values[self.scaled] = sources * (-carrier[self.picks])[:, None]
         values[self.conjugate] = np.conj(values[self.conjugate])
         return values, sources
+
+    def needed_system_slots(self, tape):
+        """
+        Matrix slots (< nnz) whose cotangent the gradient reads: outputs on the derivative tape and
+        the carrier-scaled slots. Returns (slots, rows, columns), cached (the tape layout is fixed).
+        """
+        if getattr(self, "_needed", None) is None:
+            rows = [self.output_row[columns] for _, columns, _, _ in tape] + [self.scaled]
+            needed = _np.unique(np.concatenate(rows)) if rows else np.zeros(0, dtype=np.int64)
+            needed = needed[needed < self.nnz].astype(np.int64)
+            self._needed = (needed, np.ascontiguousarray(self.system_rows[needed], dtype=np.int64),
+                            np.ascontiguousarray(self.system_columns[needed], dtype=np.int64))
+        return self._needed
+
+    def forward_into(self, coefficients, carrier):
+        """
+        Write the matrix slot values straight into a zeroed LU storage buffer (slots + RHS rows, F),
+        so no separate (nnz, F) array is built and copied. Returns (buffer, sources), or None
+        without the C kernel.
+        """
+        kernel = _slot_kernel("slot_forward")
+        if kernel is None or not coefficients.flags.c_contiguous:
+            return None
+        frequency_count = coefficients.shape[1]
+        buffer = np.zeros((self.factor_slots + self.count - self.nnz, frequency_count), dtype=np.complex128)
+        sources = np.empty((self.scaled.size, frequency_count), dtype=np.complex128)
+        kernel(buffer, frequency_count, self.from_output, self.output_index, coefficients,
+               self.from_base, self.base_values, self.scaled, self.picks,
+               np.ascontiguousarray(carrier, dtype=np.complex128), sources, self.conjugate, self.factor_rows)
+        return buffer, sources
 
     def backward(self, values_bar, sources, carrier, carrier_bar):
         """
@@ -553,11 +596,18 @@ def _forward_fast(plan, optimized, keep):
     signal_coefficients, signal_tape = components(real_ps, plan.signal_groups, plan.signal_outputs,
                                                   plan.signal_changing_indices, by_output=plan.gather is not None)
     rhs = np.zeros((plan.size, frequency_count), dtype=np.complex128)
+    factor_buffer = None
     if plan.gather is not None:
         values0 = None
-        slot_values, scaled_sources = plan.gather.forward(signal_coefficients, carrier)
-        system_values = slot_values[:plan.gather.nnz]  # (nnz, F), contiguous
-        rhs[plan.rhs_rows] = slot_values[plan.gather.nnz:]
+        direct = plan.gather.forward_into(signal_coefficients, carrier)
+        if direct is not None:  # slot values written straight into the LU storage
+            factor_buffer, scaled_sources = direct
+            system_values = None
+            rhs[plan.rhs_rows] = factor_buffer[plan.gather.factor_slots:]
+        else:
+            slot_values, scaled_sources = plan.gather.forward(signal_coefficients, carrier)
+            system_values = slot_values[:plan.gather.nnz]  # (nnz, F), contiguous
+            rhs[plan.rhs_rows] = slot_values[plan.gather.nnz:]
     else:
         scaled_sources = None
         values0 = np.repeat(plan.signal_base[:, None], frequency_count, axis=1)
@@ -581,7 +631,10 @@ def _forward_fast(plan, optimized, keep):
     c_mat = np.repeat(c_vec[:, None], frequency_count, axis=1)
 
     lu = plan.static_lu
-    factors = lu.factor_entries(system_values)
+    if factor_buffer is not None:
+        factors = lu.factor_buffer(factor_buffer)
+    else:
+        factors = lu.factor_entries(system_values)
     solution = lu.solve_nf(factors, rhs, "N")       # (N, F)
     weights = lu.solve_nf(factors, c_mat, "H")      # (N, F)
 
@@ -629,6 +682,7 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
     solution_bar = np.asarray(signal_bar_t, dtype=np.complex128)  # (N, F)
     c_vec = s["c_vec"]
     lam = None
+    shortcut_alpha = None
     norm = np.sum(np.abs(c_vec) ** 2)
     if norm > 0:
         alpha = (c_vec @ solution_bar) / norm  # (F,)
@@ -636,7 +690,9 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
         scale = np.sqrt(np.sum(np.abs(solution_bar) ** 2, axis=0))
         if np.all(np.sqrt(np.sum(np.abs(residual) ** 2, axis=0)) <= 1e-13 * np.maximum(scale, 1e-300)):
             lam = np.conj(weights) * alpha
+            shortcut_alpha = alpha
     if lam is None:
+        shortcut_alpha = None
         lam = lu.solve_nf(factors, solution_bar, "T")
     q = lu.solve_nf(factors, np.conj(weights_bar), "N")
     r, c = plan.system_rows, plan.system_columns
@@ -648,7 +704,15 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
         system_bar = slot_bar[:gather.nnz]
     else:
         system_bar = np.empty((r.size, frequency_count), dtype=np.complex128)
-    if plan.pair_products is not None:
+    selected = gather.needed_system_slots(s["signal_tape"]) if gather is not None else None
+    sel_kernel = _slot_kernel("pair_products_sel")
+    if selected is not None and sel_kernel is not None and shortcut_alpha is not None:
+        # lam = alpha conj(w): the cotangent is -conj(w[r]) (alpha x + q)[c], and only the slots the
+        # gradient reads (component outputs on the tape, carrier-scaled slots) are formed.
+        z = np.ascontiguousarray(shortcut_alpha * solution + q)
+        sel, sel_rows, sel_cols = selected
+        sel_kernel(slot_bar, frequency_count, sel, sel_rows, sel_cols, np.ascontiguousarray(weights), z)
+    elif plan.pair_products is not None:
         plan.pair_products(system_bar, frequency_count, r, c, np.ascontiguousarray(lam),
                            solution, weights, np.ascontiguousarray(q))
     else:

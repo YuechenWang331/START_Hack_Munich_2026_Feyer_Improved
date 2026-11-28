@@ -286,15 +286,23 @@ def apply_tape_rows(tape, rows, row_of_output, shape):
     from differometor import static_lu
     add = getattr(static_lu._kernel, "tape_add", None) if static_lu._kernel is not None else None
     if add is not None and rows.flags.c_contiguous and rows.dtype == np.complex128:
+        strided = getattr(static_lu._kernel, "tape_add_strided", None)
         out = np.zeros(shape[0] * shape[1])
         for constant, columns, partial, flat in tape:
             index = np.ascontiguousarray(row_of_output[columns], dtype=np.int64)
-            partial = np.ascontiguousarray(partial, dtype=np.complex128)
             if constant:
-                summed = np.ascontiguousarray(rows[index].sum(axis=1))
-                add(out, 1, summed, np.arange(index.size, dtype=np.int64), partial, flat, 1)
+                source, width, index = (np.ascontiguousarray(rows[index].sum(axis=1)), 1,
+                                        np.arange(index.size, dtype=np.int64))
             else:
-                add(out, rows.shape[1], rows, index, partial, flat, partial.shape[1])
+                source, width = rows, rows.shape[1]
+            if strided is not None and partial.dtype in (np.float64, np.complex128) and partial.ndim == 3:
+                # Partial derivatives read in place (they are strided views of the dual numbers).
+                strided(out, width, source, index, flat, partial.__array_interface__["data"][0],
+                        partial.shape[0], partial.shape[1], partial.shape[2], *partial.strides,
+                        int(partial.dtype == np.complex128))
+            else:
+                add(out, width, source, index, np.ascontiguousarray(partial, dtype=np.complex128), flat,
+                    partial.shape[1])
         return out.reshape(shape)
     flats, weights = [], []
     for constant, columns, partial, flat in tape:

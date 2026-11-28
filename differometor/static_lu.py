@@ -265,6 +265,11 @@ class StaticLU:
                 data[target] -= data[source_l] * data[source_u]
         return data
 
+    def factor_buffer(self, data):
+        """Factor in place a buffer whose first `slots` rows already hold the matrix values (C kernel)."""
+        _kernel.factor(data, data.shape[1], *self.kernel_program)
+        return data
+
     def factor_entries(self, values_ef):
         """Like `factor`, for values already stored entry-major: (nnz, F)."""
         data = np.zeros((self.slots, values_ef.shape[1]), dtype=np.complex128)
