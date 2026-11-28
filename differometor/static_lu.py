@@ -74,6 +74,9 @@ class StaticLU:
         rows = np.asarray(rows)
         columns = np.asarray(columns)
         self.size = size
+        if _kernel is not None and hasattr(_kernel, "analyze"):
+            self._init_kernel(rows, columns, size)
+            return
         new = minimum_degree_order(rows, columns, size)  # new position of each old index
         self.new = new
         self.old = np.argsort(new)  # old index at each new position
@@ -159,6 +162,29 @@ class StaticLU:
             "Lt": _csr(self.l_cols, self.l_rows, self.l_slots, size, ascending=False, diag=False),
             "Ut": _csr(self.u_cols, self.u_rows, self.u_slots, size, ascending=True, diag=True),
         }
+
+    def _init_kernel(self, rows, columns, size):
+        """Symbolic analysis in C (same ordering rule, fill, slot layout and program as below)."""
+        raw = _kernel.analyze(np.ascontiguousarray(rows, dtype=np.int64),
+                              np.ascontiguousarray(columns, dtype=np.int64), size)
+        arrays = [np.frombuffer(b, dtype=np.int64) for b in raw[:-1]]
+        (self.new, self.input_slots, pivots, l_ptr, l_idx, t_ptr, t_idx, t_l, t_u,
+         self.l_rows, self.l_cols, self.u_rows, self.u_cols) = arrays
+        self.slots = int(raw[-1])
+        self.old = np.argsort(self.new)
+        self.kernel_program = (pivots, l_ptr, l_idx, t_ptr, t_idx, t_l, t_u)
+        n_l = self.l_rows.size
+        self.l_slots = np.arange(size, size + n_l, dtype=np.int64)
+        self.u_slots = np.arange(size + n_l, size + n_l + self.u_rows.size, dtype=np.int64)
+        self.kernel_sched = {
+            "L": _csr(self.l_rows, self.l_cols, self.l_slots, size, ascending=True, diag=False),
+            "U": _csr(self.u_rows, self.u_cols, self.u_slots, size, ascending=False, diag=True),
+            "Lt": _csr(self.l_cols, self.l_rows, self.l_slots, size, ascending=False, diag=False),
+            "Ut": _csr(self.u_cols, self.u_rows, self.u_slots, size, ascending=True, diag=True),
+        }
+        self._numpy_inputs = None  # the kernel is used for factor and solve
+        self._program = None
+        self._sched = None
 
     def _numpy_program(self):
         if self._program is not None:

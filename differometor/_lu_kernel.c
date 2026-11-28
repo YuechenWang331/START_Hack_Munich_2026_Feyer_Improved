@@ -205,7 +205,197 @@ p0: PyBuffer_Release(&b_out);
     Py_RETURN_NONE;
 }
 
+/* ------------------------------------------------------------------------------------------
+ * analyze(rows, cols, n): symbolic analysis for the static-pattern LU.
+ *   Minimum-degree ordering of the symmetrised pattern (diagonal pivots), fill pattern of L and U,
+ *   slot numbering (diagonal 0..n-1, L by column then row, U by row then column) and the
+ *   elimination program for factor(). Bitsets of n bits per row; ties go to the lowest index.
+ * Returns bytes: (new, input_slots, pivots, l_ptr, l_idx, t_ptr, t_idx, t_l, t_u,
+ *                 l_rows, l_cols, u_rows, u_cols) as int64 arrays.
+ * ------------------------------------------------------------------------------------------ */
+#include <string.h>
+#include <stdlib.h>
+
+static int popcount64(uint64_t x) { return __builtin_popcountll(x); }
+
+static int64_t rank_below(const uint64_t *bits, int64_t pos) {
+    /* number of set bits strictly below position pos */
+    int64_t w = pos >> 6, count = 0;
+    for (int64_t i = 0; i < w; i++) count += popcount64(bits[i]);
+    uint64_t mask = (pos & 63) ? ((1ULL << (pos & 63)) - 1) : 0;
+    return count + popcount64(bits[w] & mask);
+}
+
+static PyObject *make_bytes(const int64_t *data, Py_ssize_t count) {
+    return PyBytes_FromStringAndSize((const char *)data, count * (Py_ssize_t)sizeof(int64_t));
+}
+
+static PyObject *analyze(PyObject *self, PyObject *args) {
+    PyObject *o_r, *o_c;
+    Py_ssize_t n;
+    if (!PyArg_ParseTuple(args, "OOn", &o_r, &o_c, &n)) return NULL;
+    Py_buffer b_r, b_c;
+    if (get_buffer(o_r, &b_r, 0, 8, "rows")) return NULL;
+    if (get_buffer(o_c, &b_c, 0, 8, "cols")) { PyBuffer_Release(&b_r); return NULL; }
+    const int64_t *rows = b_r.buf, *cols = b_c.buf;
+    Py_ssize_t nnz = b_r.len / 8;
+    Py_ssize_t W = (n + 63) / 64;
+    PyObject *result = NULL;
+
+    uint64_t *adj = calloc((size_t)(n * W), 8), *U = calloc((size_t)(n * W), 8), *Lc = calloc((size_t)(n * W), 8);
+    uint64_t *nb = calloc((size_t)W, 8);
+    int64_t *deg = calloc((size_t)n, 8), *newpos = calloc((size_t)n, 8), *lptrk = calloc((size_t)n + 1, 8), *uptrk = calloc((size_t)n + 1, 8);
+    char *done = calloc((size_t)n, 1);
+    int64_t *input_slots = malloc((size_t)(nnz > 0 ? nnz : 1) * 8);
+    int64_t *pivots = NULL, *l_ptr = NULL, *l_idx = NULL, *t_ptr = NULL, *t_idx = NULL, *t_l = NULL, *t_u = NULL;
+    int64_t *l_rows = NULL, *l_cols = NULL, *u_rows = NULL, *u_cols = NULL;
+    if (!adj || !U || !Lc || !nb || !deg || !newpos || !lptrk || !uptrk || !done || !input_slots) { PyErr_NoMemory(); goto cleanup; }
+
+    /* 1. minimum degree on the symmetrised pattern */
+    for (Py_ssize_t e = 0; e < nnz; e++) {
+        int64_t r = rows[e], c = cols[e];
+        if (r < 0 || c < 0 || r >= n || c >= n) { PyErr_SetString(PyExc_IndexError, "index out of range"); goto cleanup; }
+        if (r != c) { adj[r * W + (c >> 6)] |= 1ULL << (c & 63); adj[c * W + (r >> 6)] |= 1ULL << (r & 63); }
+    }
+    for (Py_ssize_t i = 0; i < n; i++) { int64_t d = 0; for (Py_ssize_t w = 0; w < W; w++) d += popcount64(adj[i * W + w]); deg[i] = d; }
+    for (Py_ssize_t step = 0; step < n; step++) {
+        int64_t node = -1;
+        for (Py_ssize_t i = 0; i < n; i++) if (!done[i] && (node < 0 || deg[i] < deg[node])) node = i;
+        done[node] = 1;
+        newpos[node] = step;
+        memcpy(nb, adj + node * W, (size_t)W * 8);
+        for (Py_ssize_t w = 0; w < W; w++) {
+            uint64_t bits = nb[w];
+            while (bits) {
+                int b = __builtin_ctzll(bits); bits &= bits - 1;
+                int64_t j = w * 64 + b;
+                uint64_t *aj = adj + j * W;
+                int64_t d = 0;
+                for (Py_ssize_t v = 0; v < W; v++) { aj[v] |= nb[v]; }
+                aj[j >> 6] &= ~(1ULL << (j & 63));
+                aj[node >> 6] &= ~(1ULL << (node & 63));
+                for (Py_ssize_t v = 0; v < W; v++) d += popcount64(aj[v]);
+                deg[j] = d;
+            }
+        }
+        memset(adj + node * W, 0, (size_t)W * 8);
+    }
+
+    /* 2. fill pattern of the permuted matrix */
+    for (Py_ssize_t e = 0; e < nnz; e++) {
+        int64_t i = newpos[rows[e]], j = newpos[cols[e]];
+        if (j > i) U[i * W + (j >> 6)] |= 1ULL << (j & 63);
+        else if (i > j) Lc[j * W + (i >> 6)] |= 1ULL << (i & 63);
+    }
+    for (Py_ssize_t k = 0; k < n; k++) {
+        uint64_t *lower = Lc + k * W, *upper = U + k * W;
+        int any_l = 0, any_u = 0;
+        for (Py_ssize_t w = 0; w < W; w++) { any_l |= lower[w] != 0; any_u |= upper[w] != 0; }
+        if (!any_l || !any_u) continue;
+        for (Py_ssize_t w = 0; w < W; w++) {
+            uint64_t bits = lower[w];
+            while (bits) {  /* row i of U gains upper bits j > i */
+                int b = __builtin_ctzll(bits); bits &= bits - 1;
+                int64_t i = w * 64 + b;
+                uint64_t *ui = U + i * W;
+                for (Py_ssize_t v = (i + 1) >> 6; v < W; v++) {
+                    uint64_t m = upper[v];
+                    if (v == ((i + 1) >> 6) && ((i + 1) & 63)) m &= ~((1ULL << ((i + 1) & 63)) - 1);
+                    ui[v] |= m;
+                }
+            }
+        }
+        for (Py_ssize_t w = 0; w < W; w++) {
+            uint64_t bits = upper[w];
+            while (bits) {  /* column j of L gains lower bits i > j */
+                int b = __builtin_ctzll(bits); bits &= bits - 1;
+                int64_t j = w * 64 + b;
+                uint64_t *lj = Lc + j * W;
+                for (Py_ssize_t v = (j + 1) >> 6; v < W; v++) {
+                    uint64_t m = lower[v];
+                    if (v == ((j + 1) >> 6) && ((j + 1) & 63)) m &= ~((1ULL << ((j + 1) & 63)) - 1);
+                    lj[v] |= m;
+                }
+            }
+        }
+    }
+
+    /* 3. slot numbering */
+    for (Py_ssize_t k = 0; k < n; k++) {
+        int64_t cl = 0, cu = 0;
+        for (Py_ssize_t w = 0; w < W; w++) { cl += popcount64(Lc[k * W + w]); cu += popcount64(U[k * W + w]); }
+        lptrk[k + 1] = lptrk[k] + cl;
+        uptrk[k + 1] = uptrk[k] + cu;
+    }
+    int64_t nL = lptrk[n], nU = uptrk[n];
+#define SLOT(i, j) ((i) == (j) ? (int64_t)(i) : ((i) > (j) ? n + lptrk[(j)] + rank_below(Lc + (j) * W, (i)) \
+                                                            : n + nL + uptrk[(i)] + rank_below(U + (i) * W, (j))))
+    for (Py_ssize_t e = 0; e < nnz; e++) input_slots[e] = SLOT(newpos[rows[e]], newpos[cols[e]]);
+
+    /* 4. elimination program */
+    int64_t npiv = 0, nl = 0, nt = 0;
+    for (Py_ssize_t k = 0; k < n; k++) {
+        int64_t cl = lptrk[k + 1] - lptrk[k], cu = uptrk[k + 1] - uptrk[k];
+        if (cl) { npiv++; nl += cl; nt += cl * cu; }
+    }
+    pivots = malloc((size_t)(npiv + 1) * 8); l_ptr = malloc((size_t)(npiv + 1) * 8); t_ptr = malloc((size_t)(npiv + 1) * 8);
+    l_idx = malloc((size_t)(nl + 1) * 8); t_idx = malloc((size_t)(nt + 1) * 8); t_l = malloc((size_t)(nt + 1) * 8); t_u = malloc((size_t)(nt + 1) * 8);
+    l_rows = malloc((size_t)(nL + 1) * 8); l_cols = malloc((size_t)(nL + 1) * 8); u_rows = malloc((size_t)(nU + 1) * 8); u_cols = malloc((size_t)(nU + 1) * 8);
+    if (!pivots || !l_ptr || !t_ptr || !l_idx || !t_idx || !t_l || !t_u || !l_rows || !l_cols || !u_rows || !u_cols) { PyErr_NoMemory(); goto cleanup; }
+    {
+        int64_t p = 0, li = 0, ti = 0, a = 0, bidx = 0;
+        l_ptr[0] = 0; t_ptr[0] = 0;
+        int64_t *ups = malloc((size_t)(n + 1) * 8), *upslot = malloc((size_t)(n + 1) * 8);
+        if (!ups || !upslot) { free(ups); free(upslot); PyErr_NoMemory(); goto cleanup; }
+        for (Py_ssize_t k = 0; k < n; k++) {
+            /* L and U entry lists in slot order */
+            for (Py_ssize_t w = 0; w < W; w++) {
+                uint64_t bits = Lc[k * W + w];
+                while (bits) { int b = __builtin_ctzll(bits); bits &= bits - 1; l_rows[a] = w * 64 + b; l_cols[a] = k; a++; }
+                bits = U[k * W + w];
+                while (bits) { int b = __builtin_ctzll(bits); bits &= bits - 1; u_rows[bidx] = k; u_cols[bidx] = w * 64 + b; bidx++; }
+            }
+            int64_t cl = lptrk[k + 1] - lptrk[k];
+            if (!cl) continue;
+            int64_t cu = 0;
+            for (Py_ssize_t w = 0; w < W; w++) {
+                uint64_t bits = U[k * W + w];
+                while (bits) { int b = __builtin_ctzll(bits); bits &= bits - 1; int64_t j = w * 64 + b; ups[cu] = j; upslot[cu] = n + nL + uptrk[k] + cu; cu++; }
+            }
+            int64_t r = 0;
+            for (Py_ssize_t w = 0; w < W; w++) {
+                uint64_t bits = Lc[k * W + w];
+                while (bits) {
+                    int b = __builtin_ctzll(bits); bits &= bits - 1;
+                    int64_t i = w * 64 + b, sik = n + lptrk[k] + r; r++;
+                    l_idx[li++] = sik;
+                    for (int64_t q = 0; q < cu; q++) {
+                        int64_t j = ups[q];
+                        t_idx[ti] = SLOT(i, j); t_l[ti] = sik; t_u[ti] = upslot[q]; ti++;
+                    }
+                }
+            }
+            pivots[p] = k; p++;
+            l_ptr[p] = li; t_ptr[p] = ti;
+        }
+        free(ups); free(upslot);
+    }
+#undef SLOT
+    result = Py_BuildValue("(NNNNNNNNNNNNNn)",
+        make_bytes(newpos, n), make_bytes(input_slots, nnz), make_bytes(pivots, npiv), make_bytes(l_ptr, npiv + 1),
+        make_bytes(l_idx, nl), make_bytes(t_ptr, npiv + 1), make_bytes(t_idx, nt), make_bytes(t_l, nt), make_bytes(t_u, nt),
+        make_bytes(l_rows, nL), make_bytes(l_cols, nL), make_bytes(u_rows, nU), make_bytes(u_cols, nU), (Py_ssize_t)(n + nL + nU));
+
+cleanup:
+    free(adj); free(U); free(Lc); free(nb); free(deg); free(newpos); free(lptrk); free(uptrk); free(done); free(input_slots);
+    free(pivots); free(l_ptr); free(l_idx); free(t_ptr); free(t_idx); free(t_l); free(t_u);
+    free(l_rows); free(l_cols); free(u_rows); free(u_cols);
+    PyBuffer_Release(&b_r); PyBuffer_Release(&b_c);
+    return result;
+}
+
 static PyMethodDef methods[] = {
+    {"analyze", analyze, METH_VARARGS, "Symbolic analysis (ordering, fill, slots, elimination program)."},
     {"pair_products", pair_products, METH_VARARGS, "Signal-matrix cotangent -lam[r]*x[c] - conj(w[r])*q[c]."},
     {"factor", factor, METH_VARARGS, "In-place static-pattern LU over all frequencies."},
     {"trisolve", trisolve, METH_VARARGS, "In-place sparse triangular solve over all frequencies."},
