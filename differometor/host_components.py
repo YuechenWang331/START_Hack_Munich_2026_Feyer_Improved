@@ -265,6 +265,37 @@ def _prepare_tape(indices, active, writes_by_column, selected, rows_in, width_pa
     return basis, scatter
 
 
+def apply_tape_rows(tape, rows, row_of_output, shape):
+    """
+    `apply_tape` for cotangents stored by row: output k's cotangent over the batch is
+    `rows[row_of_output[k]]` (rows: (R, F)). Same result, without an (F, outputs) array.
+    """
+    from differometor import static_lu
+    add = getattr(static_lu._kernel, "tape_add", None) if static_lu._kernel is not None else None
+    if add is not None and rows.flags.c_contiguous and rows.dtype == np.complex128:
+        out = np.zeros(shape[0] * shape[1])
+        for constant, columns, partial, flat in tape:
+            index = np.ascontiguousarray(row_of_output[columns], dtype=np.int64)
+            partial = np.ascontiguousarray(partial, dtype=np.complex128)
+            if constant:
+                summed = np.ascontiguousarray(rows[index].sum(axis=1))
+                add(out, 1, summed, np.arange(index.size, dtype=np.int64), partial, flat, 1)
+            else:
+                add(out, rows.shape[1], rows, index, partial, flat, partial.shape[1])
+        return out.reshape(shape)
+    flats, weights = [], []
+    for constant, columns, partial, flat in tape:
+        g = rows[row_of_output[columns]]  # (n_writes, F)
+        if constant:
+            g = g.sum(axis=1, keepdims=True)
+        weights.append(np.real(g.T[None] * partial).ravel())
+        flats.append(flat)
+    if not flats:
+        return np.zeros(shape)
+    return np.bincount(np.concatenate(flats), weights=np.concatenate(weights),
+                       minlength=shape[0] * shape[1]).reshape(shape)
+
+
 def apply_tape(tape, cotangent, shape):
     """Parameter-row gradients (shape) from output cotangents and a tape of evaluate_with_tape."""
     cotangent = np.asarray(cotangent)

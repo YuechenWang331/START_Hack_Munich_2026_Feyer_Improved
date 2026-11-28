@@ -114,6 +114,12 @@ class Plan:
                 self.gather = None
 
 
+def _slot_kernel():
+    """The C kernel's slot_reverse, or None (older build or no C compiler)."""
+    from differometor import static_lu
+    return getattr(static_lu._kernel, "slot_reverse", None) if static_lu._kernel is not None else None
+
+
 class _SignalGather:
     """
     Direct map from component outputs to the matrix slots and right-hand side (fast path).
@@ -147,8 +153,13 @@ class _SignalGather:
         placed = place_of[entries]
         self.scaled = np.flatnonzero(placed >= 0)
         self.picks = plan.signal_carrier_indices[placed[self.scaled]]
-        self.conjugate = np.flatnonzero(plan.signal_conjugate[entries])
+        self.conjugate = np.flatnonzero(plan.signal_conjugate[entries]).astype(np.int64)
+        self.scaled = self.scaled.astype(np.int64)
+        self.picks = np.asarray(self.picks, dtype=np.int64)
         self.output_count = outputs.size
+        # Row of the slot cotangents that holds each output's cotangent (count = an all-zero row).
+        self.output_row = np.full(outputs.size, self.count, dtype=np.int64)
+        self.output_row[self.output_index] = self.from_output
 
     def forward(self, coefficients, carrier):
         """Slot values (count, F) and the unscaled sources of the carrier-scaled slots."""
@@ -162,14 +173,21 @@ class _SignalGather:
         return values, sources
 
     def backward(self, values_bar, sources, carrier, carrier_bar):
-        """Component-output cotangents (F, outputs); adds the carrier part to carrier_bar."""
+        """
+        Turn slot cotangents (count + 1, F; the last row zero) in place into output cotangents
+        stored by row: output k's cotangent is row `output_row[k]`. Adds the carrier part to
+        carrier_bar. No (outputs, F) array is built; the tape reads the rows directly.
+        """
+        kernel = _slot_kernel()
+        if kernel is not None and values_bar.flags.c_contiguous and carrier_bar.flags.c_contiguous:
+            kernel(values_bar, values_bar.shape[1], self.conjugate, self.scaled, self.picks,
+                   np.ascontiguousarray(sources), np.ascontiguousarray(carrier, dtype=np.complex128), carrier_bar)
+            return values_bar
         values_bar[self.conjugate] = np.conj(values_bar[self.conjugate])
         scaled_bar = values_bar[self.scaled]
         np.add.at(carrier_bar, self.picks, -np.sum(scaled_bar * sources, axis=1))
         values_bar[self.scaled] = scaled_bar * (-carrier[self.picks])[:, None]
-        output_bar = np.zeros((self.output_count, values_bar.shape[1]), dtype=np.complex128)
-        output_bar[self.output_index] = values_bar[self.from_output]
-        return output_bar.T
+        return values_bar
 
 
 def _expand(rows, indices, values):
@@ -612,7 +630,8 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
     gather = plan.gather
     carrier_bar = np.asarray(carrier_bar_t, dtype=np.complex128).reshape(-1).copy()  # (CN,)
     if gather is not None:
-        slot_bar = np.empty((gather.count, frequency_count), dtype=np.complex128)
+        slot_bar = np.empty((gather.count + 1, frequency_count), dtype=np.complex128)
+        slot_bar[gather.count] = 0.0
         system_bar = slot_bar[:gather.nnz]
     else:
         system_bar = np.empty((r.size, frequency_count), dtype=np.complex128)
@@ -623,8 +642,8 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
         system_bar[...] = -lam[r] * solution[c] - np.conj(weights[r]) * q[c]  # (nnz, F)
 
     if gather is not None:
-        slot_bar[gather.nnz:] = lam[plan.rhs_rows]
-        output_bar = gather.backward(slot_bar, s["scaled_sources"], carrier, carrier_bar)  # (F, outputs)
+        slot_bar[gather.nnz:gather.count] = lam[plan.rhs_rows]
+        output_rows = gather.backward(slot_bar, s["scaled_sources"], carrier, carrier_bar)
     else:
         values_bar = np.zeros((plan.signal_base.size, frequency_count), dtype=np.complex128)
         values_bar[plan.system_slots] = system_bar  # slots are unique
@@ -652,7 +671,10 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
         np.add.at(p_bar, plan.qhd_parameter_indices, angle_bar)
 
     ps_shape = s["ps"].shape
-    ps_bar = _host.apply_tape(s["signal_tape"], output_bar, ps_shape)
+    if gather is not None:
+        ps_bar = _host.apply_tape_rows(s["signal_tape"], output_rows, gather.output_row, ps_shape)
+    else:
+        ps_bar = _host.apply_tape(s["signal_tape"], output_bar, ps_shape)
     ps_bar += _host.apply_tape(s["noise_tape"], noise_values_bar[plan.noise_matrix_indices].T, ps_shape)
     ps_bar[:, plan.signal_changing_indices] = 0
     pc_bar = ps_bar.sum(axis=0, keepdims=True)

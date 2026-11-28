@@ -394,7 +394,109 @@ cleanup:
     return result;
 }
 
+
+/* ------------------------------------------------------------------------------------------
+ * slot_reverse(bar, F, conj_rows, scaled_rows, picks, sources, carrier, carrier_bar)
+ *   Reverse of the slot gather, in place on bar (rows of F complex values):
+ *   1. bar[r] = conj(bar[r]) for r in conj_rows;
+ *   2. for j: s = sum_f bar[scaled_rows[j], f] * sources[j, f];
+ *            carrier_bar[picks[j]] -= s;  bar[scaled_rows[j]] *= -carrier[picks[j]].
+ * ------------------------------------------------------------------------------------------ */
+static PyObject *slot_reverse(PyObject *self, PyObject *args) {
+    PyObject *o_bar, *o_cr, *o_sr, *o_pk, *o_src, *o_car, *o_cb;
+    Py_ssize_t F;
+    if (!PyArg_ParseTuple(args, "OnOOOOOO", &o_bar, &F, &o_cr, &o_sr, &o_pk, &o_src, &o_car, &o_cb)) return NULL;
+    Py_buffer b_bar, b_cr, b_sr, b_pk, b_src, b_car, b_cb;
+    if (get_buffer(o_bar, &b_bar, 1, 16, "bar")) return NULL;
+    if (get_buffer(o_cr, &b_cr, 0, 8, "conj_rows")) goto s0;
+    if (get_buffer(o_sr, &b_sr, 0, 8, "scaled_rows")) goto s1;
+    if (get_buffer(o_pk, &b_pk, 0, 8, "picks")) goto s2;
+    if (get_buffer(o_src, &b_src, 0, 16, "sources")) goto s3;
+    if (get_buffer(o_car, &b_car, 0, 16, "carrier")) goto s4;
+    if (get_buffer(o_cb, &b_cb, 1, 16, "carrier_bar")) goto s5;
+    {
+        double *bar = (double *)b_bar.buf, *cb = (double *)b_cb.buf;
+        const int64_t *cr = b_cr.buf, *sr = b_sr.buf, *pk = b_pk.buf;
+        const double *src = b_src.buf, *car = b_car.buf;
+        Py_ssize_t nc = b_cr.len / 8, ns = b_sr.len / 8;
+        Py_BEGIN_ALLOW_THREADS
+        for (Py_ssize_t k = 0; k < nc; k++) {
+            double *row = bar + 2 * cr[k] * F;
+            for (Py_ssize_t f = 0; f < F; f++) row[2 * f + 1] = -row[2 * f + 1];
+        }
+        for (Py_ssize_t j = 0; j < ns; j++) {
+            double *row = bar + 2 * sr[j] * F;
+            const double *sv = src + 2 * j * F;
+            double sum_r = 0.0, sum_i = 0.0;
+            for (Py_ssize_t f = 0; f < F; f++) {
+                double br = row[2 * f], bi = row[2 * f + 1], xr = sv[2 * f], xi = sv[2 * f + 1];
+                sum_r += br * xr - bi * xi;
+                sum_i += br * xi + bi * xr;
+            }
+            cb[2 * pk[j]] -= sum_r;
+            cb[2 * pk[j] + 1] -= sum_i;
+            double mr = -car[2 * pk[j]], mi = -car[2 * pk[j] + 1];
+            for (Py_ssize_t f = 0; f < F; f++) {
+                double br = row[2 * f], bi = row[2 * f + 1];
+                row[2 * f] = br * mr - bi * mi;
+                row[2 * f + 1] = br * mi + bi * mr;
+            }
+        }
+        Py_END_ALLOW_THREADS
+    }
+    PyBuffer_Release(&b_cb);
+s5: PyBuffer_Release(&b_car);
+s4: PyBuffer_Release(&b_src);
+s3: PyBuffer_Release(&b_pk);
+s2: PyBuffer_Release(&b_sr);
+s1: PyBuffer_Release(&b_cr);
+s0: PyBuffer_Release(&b_bar);
+    if (PyErr_Occurred()) return NULL;
+    Py_RETURN_NONE;
+}
+
+/* ------------------------------------------------------------------------------------------
+ * tape_add(out, Fr, rows, row_idx, partial, flat, rows_in)
+ *   out[flat[k]] += Re(g * partial[k]) over k = (a * rows_in + i) * W + w (C order),
+ *   with g = rows[row_idx[w] * Fr + i]: one derivative-tape entry, accumulated in the same
+ *   order as np.bincount over the concatenated weights.
+ * ------------------------------------------------------------------------------------------ */
+static PyObject *tape_add(PyObject *self, PyObject *args) {
+    PyObject *o_out, *o_rows, *o_idx, *o_par, *o_flat;
+    Py_ssize_t Fr, rows_in;
+    if (!PyArg_ParseTuple(args, "OnOOOOn", &o_out, &Fr, &o_rows, &o_idx, &o_par, &o_flat, &rows_in)) return NULL;
+    Py_buffer b_out, b_rows, b_idx, b_par, b_flat;
+    if (get_buffer(o_out, &b_out, 1, 8, "out")) return NULL;
+    if (get_buffer(o_rows, &b_rows, 0, 16, "rows")) goto t0;
+    if (get_buffer(o_idx, &b_idx, 0, 8, "row_idx")) goto t1;
+    if (get_buffer(o_par, &b_par, 0, 16, "partial")) goto t2;
+    if (get_buffer(o_flat, &b_flat, 0, 8, "flat")) goto t3;
+    {
+        double *out = (double *)b_out.buf;
+        const double *rows = b_rows.buf, *par = b_par.buf;
+        const int64_t *idx = b_idx.buf, *flat = b_flat.buf;
+        Py_ssize_t W = b_idx.len / 8, total = b_flat.len / 8;
+        Py_ssize_t per_a = rows_in * W;
+        Py_BEGIN_ALLOW_THREADS
+        for (Py_ssize_t k = 0; k < total; k++) {
+            Py_ssize_t rem = k % per_a, i = rem / W, w = rem % W;
+            const double *g = rows + 2 * (idx[w] * Fr + i);
+            out[flat[k]] += g[0] * par[2 * k] - g[1] * par[2 * k + 1];
+        }
+        Py_END_ALLOW_THREADS
+    }
+    PyBuffer_Release(&b_flat);
+t3: PyBuffer_Release(&b_par);
+t2: PyBuffer_Release(&b_idx);
+t1: PyBuffer_Release(&b_rows);
+t0: PyBuffer_Release(&b_out);
+    if (PyErr_Occurred()) return NULL;
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
+    {"tape_add", tape_add, METH_VARARGS, "Accumulate one derivative-tape entry into a gradient."},
+    {"slot_reverse", slot_reverse, METH_VARARGS, "Reverse of the slot gather (conjugates, carrier scaling)."},
     {"analyze", analyze, METH_VARARGS, "Symbolic analysis (ordering, fill, slots, elimination program)."},
     {"pair_products", pair_products, METH_VARARGS, "Signal-matrix cotangent -lam[r]*x[c] - conj(w[r])*q[c]."},
     {"factor", factor, METH_VARARGS, "In-place static-pattern LU over all frequencies."},
