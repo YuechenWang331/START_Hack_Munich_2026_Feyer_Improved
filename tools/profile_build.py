@@ -45,7 +45,8 @@ expected = jnp.asarray(reference["sensitivities"], dtype=jnp.float64)
 mark("jnp.asarray of benchmark inputs")
 
 from differometor.build import build, pairs_to_arrays, prepare_arrays, to_value_systems
-from differometor import engine, simulate as sim
+from differometor import engine
+sim = sys.modules["differometor.simulate"]
 instructions, matrices, metadata = build(setup)
 mark("build.build")
 arrays_to_prepare, carrier_arrays, signal_arrays, noise_arrays = pairs_to_arrays(*instructions, pairs, [("f", "frequency")])
