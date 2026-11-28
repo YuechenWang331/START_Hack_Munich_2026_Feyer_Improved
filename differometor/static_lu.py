@@ -16,6 +16,11 @@ Numbers are recomputed on every call; only the sparsity pattern is analysed once
 """
 import numpy as np
 
+try:  # optional C kernel (built by `pip install -e .`); NumPy fallback otherwise
+    from differometor import _lu_kernel as _kernel
+except ImportError:  # pragma: no cover - depends on the build environment
+    _kernel = None
+
 
 class SegmentSum:
     """Precomputed `out[..., index] += values` along one axis, using a sort and np.add.reduceat."""
@@ -126,6 +131,8 @@ class StaticLU:
         sl_all = np.array(sl_flat, dtype=np.int64)
         su_all = np.array(su_flat, dtype=np.int64)
         pivots_arr = np.array(pivots, dtype=np.int64)
+        self.kernel_program = (pivots_arr, np.array(l_bounds, dtype=np.int64), l_all,
+                               np.array(t_bounds, dtype=np.int64), t_all, sl_all, su_all)
         l_pivot = np.repeat(pivots_arr, np.diff(l_bounds))  # pivot of every L entry
         t_pivot = np.repeat(pivots_arr, np.diff(t_bounds))  # pivot of every update term
 
@@ -182,6 +189,13 @@ class StaticLU:
         self.u_rows = np.array([e[0] for e in u_entries], dtype=np.int64)
         self.u_cols = np.array([e[1] for e in u_entries], dtype=np.int64)
         self.u_slots = np.array([slot[e] for e in u_entries], dtype=np.int64)
+        # Row-compressed dependencies for the C kernel: (order, ptr, cols, slots, diag).
+        self.kernel_sched = {
+            "L": _csr(self.l_rows, self.l_cols, self.l_slots, size, ascending=True, diag=False),
+            "U": _csr(self.u_rows, self.u_cols, self.u_slots, size, ascending=False, diag=True),
+            "Lt": _csr(self.l_cols, self.l_rows, self.l_slots, size, ascending=False, diag=False),
+            "Ut": _csr(self.u_cols, self.u_rows, self.u_slots, size, ascending=True, diag=True),
+        }
         # Level schedules: (solved rows, their dependency entries) per level.
         self.sched = {
             "L": _schedule(self.l_rows, self.l_cols, self.l_slots, size, ascending=True),
@@ -197,14 +211,29 @@ class StaticLU:
         """
         data = np.zeros((self.slots, values.shape[0]), dtype=np.complex128)
         data[self.input_slots] = values.T
+        if _kernel is not None:
+            _kernel.factor(data, values.shape[0], *self.kernel_program)
+            return data
         for l_slots, diag, target, source_l, source_u in self.program:
             data[l_slots] /= data[diag]
             if target is not None:
                 data[target] -= data[source_l] * data[source_u]
         return data
 
+    def _solve_kernel(self, data, rhs, trans):
+        if rhs.ndim == 2:
+            b = np.ascontiguousarray(rhs.T[self.old], dtype=np.complex128)  # (N, F)
+            return _kernel_solve_2d(self, data, b, trans)[self.new].T
+        out = np.empty(rhs.shape, dtype=np.complex128)
+        for d in range(rhs.shape[2]):
+            b = np.ascontiguousarray(rhs[:, :, d].T[self.old], dtype=np.complex128)
+            out[:, :, d] = _kernel_solve_2d(self, data, b, trans)[self.new].T
+        return out
+
     def solve(self, data, rhs, trans="N"):
         """Solve op(A) x = rhs for every frequency. rhs: (F, N) or (F, N, D) in original order."""
+        if _kernel is not None:
+            return self._solve_kernel(data, rhs, trans)
         b = np.moveaxis(rhs, 0, 1)[self.old]  # (N, F[, D]) in pivot order
         diag = data[:self.size]
         if trans == "N":
@@ -218,6 +247,16 @@ class StaticLU:
             y = _triangular(data, b, self.sched["Ut"], diag)
             x = _triangular(data, y, self.sched["Lt"], None)
         return np.moveaxis(x[self.new], 0, 1)
+
+
+def _csr(rows, cols, slots, size, ascending, diag):
+    """Dependencies grouped by row, plus the row processing order, for the C kernel."""
+    order = np.argsort(rows, kind="stable")
+    ptr = np.zeros(size + 1, dtype=np.int64)
+    np.cumsum(np.bincount(rows, minlength=size), out=ptr[1:])
+    sequence = np.arange(size, dtype=np.int64) if ascending else np.arange(size - 1, -1, -1, dtype=np.int64)
+    return (sequence, ptr, np.ascontiguousarray(cols[order], dtype=np.int64),
+            np.ascontiguousarray(slots[order], dtype=np.int64), diag)
 
 
 def minimum_degree_order(rows, columns, size):
@@ -254,6 +293,16 @@ def minimum_degree_order(rows, columns, size):
             heapq.heappush(heap, (len(others), other))
         neighbours[node] = set()
     return position
+
+
+def _kernel_solve_2d(lu, data, b, trans):
+    """b: (N, F) contiguous in pivot order; solved in place."""
+    conj = trans == "H"
+    steps = ("L", "U") if trans == "N" else ("Ut", "Lt")
+    for name in steps:
+        order, ptr, cols, slots, diag = lu.kernel_sched[name]
+        _kernel.trisolve(b, b.shape[1], data, order, ptr, cols, slots, diag, conj)
+    return b
 
 
 def _schedule(rows, cols, slots, size, ascending):
