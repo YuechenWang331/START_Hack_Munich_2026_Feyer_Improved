@@ -14,6 +14,10 @@ PY=python
     echo "--- grid run $run ---"
     "$PY" benchmark.py --repeats 3 --output official.json 2>&1 | grep -vE "^(Forward|Sensitivity|Gradient|Host transfer): [0-9]"
   done
+  for run in 1 2; do
+    echo "--- fast harness (NumPy engine, no JAX) grid run $run ---"
+    "$PY" benchmark_fast.py --repeats 3 --output fast.json 2>&1 | grep -E "^(Complete|Python|Read|Build|Forward sim|Sensitivity,|Reverse|PASS)"
+  done
   echo "--- aligo ---"
   "$PY" benchmark_aligo.py --repeats 3 --output official-aligo.json 2>&1 | grep -vE "^(Forward|Sensitivity|Gradient|Host transfer): [0-9]"
   echo "=== done ==="
