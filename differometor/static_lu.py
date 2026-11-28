@@ -28,6 +28,10 @@ class SegmentSum:
         self.size = size
         self.identity = sorted_index.size == size and np.array_equal(self.targets, np.arange(size))
 
+    def sum_only(self, values):
+        """Sums over axis 0 per unique target, in the order of `self.targets`."""
+        return np.add.reduceat(values[self.order], self.starts, axis=0)
+
     def __call__(self, values, axis):
         """Sum `values` (index along `axis`) into an array of length `size` along `axis`."""
         if axis == 0:
@@ -112,12 +116,53 @@ class StaticLU:
         t_all = np.array(t_flat, dtype=np.int64)
         sl_all = np.array(sl_flat, dtype=np.int64)
         su_all = np.array(su_flat, dtype=np.int64)
+        pivots_arr = np.array(pivots, dtype=np.int64)
+        l_pivot = np.repeat(pivots_arr, np.diff(l_bounds))  # pivot of every L entry
+        t_pivot = np.repeat(pivots_arr, np.diff(t_bounds))  # pivot of every update term
+
+        # Level schedule for the elimination: pivot k must wait for every pivot that updates an
+        # entry of row k or column k (min(i, j) == k). Pivots on one level are independent: they
+        # scale disjoint L columns and only read rows/columns that are already final.
+        slot_row = np.empty(self.slots, dtype=np.int64)
+        slot_col = np.empty(self.slots, dtype=np.int64)
+        slot_row[:size] = slot_col[:size] = np.arange(size)
+        for (i, j), n in slot.items():
+            slot_row[n], slot_col[n] = i, j
+        owner = np.minimum(slot_row, slot_col)  # pivot whose row/column holds each slot
+        level = [0] * size
+        t_owner = owner[t_all].tolist()
+        for k_src, k_dst in sorted(set(zip(t_pivot.tolist(), t_owner))):
+            if level[k_dst] < level[k_src] + 1:
+                level[k_dst] = level[k_src] + 1
+        level = np.array(level, dtype=np.int64)
+        # Within a level, greedily pack pivots whose update targets do not overlap, so each
+        # batch is a plain gather / multiply / scatter with unique targets (no accumulation).
+        l_ranges = {k: (l_bounds[n], l_bounds[n + 1]) for n, k in enumerate(pivots)}
+        t_ranges = {k: (t_bounds[n], t_bounds[n + 1]) for n, k in enumerate(pivots)}
+        by_level = {}
+        for k in pivots:
+            by_level.setdefault(int(level[k]), []).append(k)
         program = []
-        for n, k in enumerate(pivots):
-            a, b = t_bounds[n], t_bounds[n + 1]
-            update = (t_all[a:b], sl_all[a:b], su_all[a:b]) if b > a else (None, None, None)
-            program.append((k, l_all[l_bounds[n]:l_bounds[n + 1]], *update))
+        for lv in sorted(by_level):
+            batches = []  # [pivots, used target set]
+            for k in by_level[lv]:
+                a, b = t_ranges[k]
+                targets = set(t_flat[a:b])
+                for batch in batches:
+                    if batch[1].isdisjoint(targets):
+                        batch[0].append(k)
+                        batch[1] |= targets
+                        break
+                else:
+                    batches.append([[k], set(targets)])
+            for members, _ in batches:
+                l_index = np.concatenate([np.arange(*l_ranges[k]) for k in members])
+                t_index = np.concatenate([np.arange(*t_ranges[k]) for k in members])
+                diag = np.concatenate([np.full(l_ranges[k][1] - l_ranges[k][0], k) for k in members])
+                update = (t_all[t_index], sl_all[t_index], su_all[t_index]) if t_index.size else (None, None, None)
+                program.append((l_all[l_index], diag, *update))
         self.program = program
+        self.program_steps = len(program)
 
         # Triangular structures (permuted indices): L strictly lower (unit diag), U strictly upper.
         l_entries = [(i, k) for k in range(size) for i in col_sets[k]]
@@ -143,8 +188,8 @@ class StaticLU:
         """
         data = np.zeros((self.slots, values.shape[0]), dtype=np.complex128)
         data[self.input_slots] = values.T
-        for k, l_slots, target, source_l, source_u in self.program:
-            data[l_slots] /= data[k]
+        for l_slots, diag, target, source_l, source_u in self.program:
+            data[l_slots] /= data[diag]
             if target is not None:
                 data[target] -= data[source_l] * data[source_u]
         return data

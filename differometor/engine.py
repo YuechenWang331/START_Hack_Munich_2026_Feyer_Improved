@@ -149,13 +149,18 @@ def forward(plan, optimized, keep=True):
     carrier_selection = np.broadcast_to(
         carrier_selection, (carrier_selection.shape[0], frequency_count, plan.size))
     adjoint_rhs = np.moveaxis(carrier_selection, 0, -1)  # (F, N, D)
+    single = adjoint_rhs.shape[-1] == 1
 
     # One static-pattern LU for all frequencies serves A x = b and A^H W = C (and the reverse pass).
     lu = _static_lu(plan, system_values)
     factors = lu.factor(system_values)
     solution = _refine(plan, lu, factors, system_values, rhs, lu.solve(factors, rhs, "N"), "N")
-    weights = _refine(plan, lu, factors, system_values, adjoint_rhs,
-                      lu.solve(factors, adjoint_rhs, "H"), "H")
+    if single:  # one detector: solve the 2-D system and restore the detector axis
+        weights = _refine(plan, lu, factors, system_values, adjoint_rhs[..., 0],
+                          lu.solve(factors, adjoint_rhs[..., 0], "H"), "H")[..., None]
+    else:
+        weights = _refine(plan, lu, factors, system_values, adjoint_rhs,
+                          lu.solve(factors, adjoint_rhs, "H"), "H")
 
     # Quantum noise from the detector weights (A^H w = c  =>  c^H A^-1 Q w = w^H Q w).
     noise_coefficients = _host._evaluate(real_ps, plan.noise_groups, plan.noise_outputs,
@@ -236,11 +241,17 @@ def backward(plan, token, carrier_bar_t, signal_bar_t, noise_bar, optimized=None
     lu, factors, system_values = plan.static_lu, s["factors"], s["system_values"]
     lam = _refine(plan, lu, factors, system_values, solution_bar,
                   lu.solve(factors, solution_bar, "T"), "T")
-    q = _refine(plan, lu, factors, system_values, np.conj(weights_bar),
-                lu.solve(factors, np.conj(weights_bar), "N"), "N")
+    if weights.shape[-1] == 1:
+        q = _refine(plan, lu, factors, system_values, np.conj(weights_bar[..., 0]),
+                    lu.solve(factors, np.conj(weights_bar[..., 0]), "N"), "N")
+        system_bar = -lam[:, r] * solution[:, c] - np.conj(weights[:, r, 0]) * q[:, c]
+        q = q[..., None]
+    else:
+        q = _refine(plan, lu, factors, system_values, np.conj(weights_bar),
+                    lu.solve(factors, np.conj(weights_bar), "N"), "N")
+        system_bar = -lam[:, r] * solution[:, c] - np.sum(np.conj(weights[:, r]) * q[:, c], axis=-1)
     rhs_bar = lam
     adjoint_rhs_bar = np.conj(q)
-    system_bar = -lam[:, r] * solution[:, c] - np.sum(np.conj(weights[:, r]) * q[:, c], axis=-1)
     s["factors"] = None
 
     values_bar = np.zeros((frequency_count, plan.signal_base.size), dtype=np.complex128)
