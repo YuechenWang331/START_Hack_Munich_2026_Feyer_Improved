@@ -157,23 +157,41 @@ def run_build_step(
     Returns `({"plan": PlanHandle, "optimized_parameters": None}, *metadata)`; with `timeit=True`,
     `(seconds, (arrays, metadata))` as before.
     """
+    import os
+    from time import perf_counter
+
+    report = os.environ.get("DIFFEROMETOR_TIMING") == "1"
+    clock = [perf_counter()]
+
+    def step(label):
+        if report:
+            now = perf_counter()
+            print(f"  [build] {label}: {now - clock[0]:.4f} s", flush=True)
+            clock[0] = now
+
     from differometor.build import build, pairs_to_arrays, prepare_arrays, to_value_systems
+    step("import build module")
 
     start = time()
     instructions, matrices, metadata = build(setup)
+    step("build")
     arrays_to_prepare, carrier_arrays, signal_arrays, noise_arrays = pairs_to_arrays(
         *instructions, optimization_pairs, changing_pairs
     )
     if changing_values is not None:
         changing_values = np.asarray(changing_values)
+    step("pairs_to_arrays")
     prepared_arrays = prepare_arrays(*arrays_to_prepare, changing_values, parameters=matrices[0])
+    step("prepare_arrays")
     all_arrays = (*prepared_arrays, *matrices, *carrier_arrays, *signal_arrays, *noise_arrays)
     if len(all_arrays) != len(_ARRAY_NAMES):
         raise ValueError(f"build produced {len(all_arrays)} arrays, expected {len(_ARRAY_NAMES)}")
     arrays = dict(zip(_ARRAY_NAMES, all_arrays))
     arrays = to_value_systems(arrays, carrier_size=matrices[1].shape[0])
+    step("to_value_systems")
     plan_id = next(_plan_ids)
     _plans[plan_id] = engine.Plan(arrays)
+    step("engine.Plan (static LU analysis)")
     simulation_arrays = {"plan": PlanHandle(plan_id), "optimized_parameters": None}
     if timeit:
         return time() - start, (simulation_arrays, metadata)

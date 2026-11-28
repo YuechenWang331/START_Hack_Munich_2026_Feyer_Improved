@@ -79,22 +79,35 @@ class StaticLU:
         self.input_slots = np.fromiter((slot[(i, j)] for i, j in zip(pr.tolist(), pc.tolist())),
                                        dtype=np.int64, count=len(pr))
 
-        # Elimination program: for pivot k, scale L column, then rank-1 update.
-        program = []
+        # Elimination program: for pivot k, scale L column, then rank-1 update. Index arrays for
+        # all pivots are built as flat Python lists and split into per-pivot views at the end.
+        pivots, l_flat, l_bounds, t_flat, sl_flat, su_flat, t_bounds = [], [], [0], [], [], [], [0]
         for k in range(size):
-            lower, upper = sorted(col_sets[k]), sorted(row_sets[k])
+            lower = col_sets[k]
             if not lower:
                 continue
-            l_slots = np.array([slot[(i, k)] for i in lower])
+            lower = sorted(lower)
+            upper = sorted(row_sets[k])
+            l_slots = [slot[(i, k)] for i in lower]
+            pivots.append(k)
+            l_flat += l_slots
+            l_bounds.append(len(l_flat))
             if upper:
-                ii = np.repeat(lower, len(upper))
-                jj = np.tile(upper, len(lower))
-                target = np.array([slot[(i, j)] for i, j in zip(ii.tolist(), jj.tolist())])
-                source_l = np.repeat(l_slots, len(upper))
-                source_u = np.tile(np.array([slot[(k, j)] for j in upper]), len(lower))
-            else:
-                target = source_l = source_u = None
-            program.append((k, l_slots, target, source_l, source_u))
+                u_slots = [slot[(k, j)] for j in upper]
+                for i, li in zip(lower, l_slots):
+                    t_flat += [slot[(i, j)] for j in upper]
+                    sl_flat += [li] * len(upper)
+                    su_flat += u_slots
+            t_bounds.append(len(t_flat))
+        l_all = np.array(l_flat, dtype=np.int64)
+        t_all = np.array(t_flat, dtype=np.int64)
+        sl_all = np.array(sl_flat, dtype=np.int64)
+        su_all = np.array(su_flat, dtype=np.int64)
+        program = []
+        for n, k in enumerate(pivots):
+            a, b = t_bounds[n], t_bounds[n + 1]
+            update = (t_all[a:b], sl_all[a:b], su_all[a:b]) if b > a else (None, None, None)
+            program.append((k, l_all[l_bounds[n]:l_bounds[n + 1]], *update))
         self.program = program
 
         # Triangular structures (permuted indices): L strictly lower (unit diag), U strictly upper.
@@ -180,27 +193,32 @@ def minimum_degree_order(rows, columns, size):
 
 def _schedule(rows, cols, slots, size, ascending):
     """Group rows into levels: a row's level is 1 + max level of the rows it depends on."""
-    order = np.argsort(rows if ascending else -rows, kind="stable")
-    level = np.zeros(size, dtype=np.int64)
-    deps = [[] for _ in range(size)]
-    for r, c, s in zip(rows.tolist(), cols.tolist(), slots.tolist()):
-        deps[r].append((c, s))
-    sequence = range(size) if ascending else range(size - 1, -1, -1)
-    for r in sequence:
-        if deps[r]:
-            level[r] = 1 + max(level[c] for c, _ in deps[r])
+    order = np.argsort(rows, kind="stable")
+    rows, cols, slots = rows[order], cols[order], slots[order]
+    pointers = np.zeros(size + 1, dtype=np.int64)
+    np.cumsum(np.bincount(rows, minlength=size), out=pointers[1:])
+    col_list, ptr = cols.tolist(), pointers.tolist()
+    level = [0] * size
+    for r in (range(size) if ascending else range(size - 1, -1, -1)):
+        a, b = ptr[r], ptr[r + 1]
+        if b > a:
+            level[r] = 1 + max(level[c] for c in col_list[a:b])
+    level = np.array(level, dtype=np.int64)
+    members_order = np.argsort(level, kind="stable")  # rows grouped by level
+    counts = np.bincount(level)
+    position = np.empty(size, dtype=np.int64)  # index of each row within its level
+    starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+    position[members_order] = np.arange(size) - np.repeat(starts, counts)
+    entry_level = level[rows]
+    entry_order = np.lexsort((position[rows], entry_level))
+    entry_counts = np.bincount(entry_level, minlength=counts.size)
+    entry_starts = np.concatenate(([0], np.cumsum(entry_counts)))
+    dep_rows, dep_cols, dep_slots = position[rows][entry_order], cols[entry_order], slots[entry_order]
     plan = []
-    for lv in range(int(level.max()) + 1 if size else 0):
-        members = np.flatnonzero(level == lv)
-        dep_rows, dep_cols, dep_slots = [], [], []
-        for position, r in enumerate(members.tolist()):
-            for c, s in deps[r]:
-                dep_rows.append(position)
-                dep_cols.append(c)
-                dep_slots.append(s)
-        dep_rows = np.array(dep_rows, dtype=np.int64)
-        plan.append((members, SegmentSum(dep_rows, members.size), np.array(dep_cols, dtype=np.int64),
-                     np.array(dep_slots, dtype=np.int64)))
+    for lv in range(counts.size):
+        members = members_order[starts[lv]:starts[lv] + counts[lv]]
+        a, b = entry_starts[lv], entry_starts[lv + 1]
+        plan.append((members, SegmentSum(dep_rows[a:b], members.size), dep_cols[a:b], dep_slots[a:b]))
     return plan
 
 

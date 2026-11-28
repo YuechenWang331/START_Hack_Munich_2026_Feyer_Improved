@@ -102,7 +102,9 @@ def _device_array(value, dtype=None) -> jnp.ndarray:
     tiny program per dtype/shape (~5 ms each, dozens per build). Converting with
     NumPy first and then handing the buffer to JAX gives the same dtype and values.
     """
-    return jnp.asarray(np.asarray(value, dtype=dtype))
+    # The engine works on host NumPy arrays, so build results stay on the host: no device
+    # transfers (and no JAX dispatch) during the build.
+    return np.asarray(value, dtype=dtype)
 
 
 def _group_by_function(function_input_indices, function_indices, output_indices):
