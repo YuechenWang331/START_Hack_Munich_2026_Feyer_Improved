@@ -3,6 +3,8 @@ from types import FunctionType
 
 import numpy as np
 
+from differometor import _np
+
 from differometor import components
 
 
@@ -163,7 +165,7 @@ def _evaluate(parameters, groups, output_indices, cotangent=None, varying_column
         cotangent = np.asarray(cotangent)
         gradient = np.zeros_like(parameters)
 
-    for function, indices, selected, local_rows, local_columns, varies, active, writes_by_column in layout:
+    for function, indices, selected, local_rows, local_columns, varies, active, writes_by_column, _ in layout:
         count, width = indices.shape
         constant = batch_size > 1 and not varies
         rows_in = 1 if constant else batch_size
@@ -209,14 +211,15 @@ def evaluate_with_tape(parameters, groups, output_indices, varying_columns=None,
     Groups with inputs whose gradient is needed are evaluated once with dual numbers: the value
     part gives the coefficients and the derivative part is kept on a tape. `apply_tape` then
     turns output cotangents into parameter gradients with one multiply-add and one bincount,
-    without evaluating the component laws again ("fused gradient recording").
+    without evaluating the component laws again ("fused gradient recording"). Index arrays that
+    depend only on the layout (dual basis, scatter targets) are computed once per layout.
     """
     parameters = np.asarray(parameters)
     batch_size, width_params = parameters.shape
     layout = _layout(groups, output_indices, varying_columns, needed_columns)
     coefficients = np.empty((batch_size, np.asarray(output_indices[0]).size), dtype=np.complex128)
     tape = []
-    for function, indices, selected, local_rows, local_columns, varies, active, writes_by_column in layout:
+    for function, indices, selected, local_rows, local_columns, varies, active, writes_by_column, cache in layout:
         count, width = indices.shape
         constant = batch_size > 1 and not varies
         rows_in = 1 if constant else batch_size
@@ -226,8 +229,11 @@ def evaluate_with_tape(parameters, groups, output_indices, varying_columns=None,
             values = np.stack([np.broadcast_to(x, (rows_in, count)) for x in outputs], axis=-1)
             coefficients[:, selected] = values[:, local_rows, local_columns]
             continue
-        n_active = len(active)
-        basis = np.eye(n_active)[:, :, None, None]
+        key = (rows_in, width_params)
+        prepared = cache.get(key)
+        if prepared is None:
+            prepared = cache[key] = _prepare_tape(indices, active, writes_by_column, selected, rows_in, width_params)
+        basis, scatter = prepared
         dual_inputs = [inputs[..., col] for col in range(width)]
         for slot, col in enumerate(active):
             dual_inputs[col] = _Dual(inputs[..., col], basis[:, slot])
@@ -235,17 +241,28 @@ def evaluate_with_tape(parameters, groups, output_indices, varying_columns=None,
         values = np.stack([np.broadcast_to(o.value if isinstance(o, _Dual) else o, (rows_in, count))
                            for o in outputs], axis=-1)
         coefficients[:, selected] = values[:, local_rows, local_columns]
-        columns_used = indices[:, active]
+        n_active = len(active)
         for column, output in enumerate(outputs):
-            if not isinstance(output, _Dual) or column not in writes_by_column:
+            if not isinstance(output, _Dual) or column not in scatter:
                 continue
-            writes, rows = writes_by_column[column]
+            rows, all_rows, targets, flat = scatter[column]
             direction = np.broadcast_to(output.derivative, (n_active, rows_in, count))
-            partial = np.moveaxis(direction[:, :, rows], 0, -1)  # (rows_in, n_writes, n_active)
-            flat = (np.arange(rows_in)[:, None, None] * width_params + columns_used[rows][None])
-            flat = np.broadcast_to(flat, partial.shape)
-            tape.append((constant, selected[writes], partial, flat.ravel()))
+            partial = direction if all_rows else direction[:, :, rows]  # (n_active, rows_in, n_writes)
+            tape.append((constant, targets, partial, flat))
     return coefficients, tape
+
+
+def _prepare_tape(indices, active, writes_by_column, selected, rows_in, width_params):
+    """Dual-number basis and, per output column, the gradient scatter indices (n_active, rows_in, n_writes)."""
+    n_active = len(active)
+    basis = np.eye(n_active)[:, :, None, None]
+    columns_used = indices[:, active]  # (count, n_active) parameter columns
+    scatter = {}
+    for column, (writes, rows) in writes_by_column.items():
+        flat = (np.arange(rows_in)[None, :, None] * width_params + columns_used[rows].T[:, None, :])
+        all_rows = rows.size == indices.shape[0] and bool(np.all(rows == np.arange(rows.size)))
+        scatter[column] = (rows, all_rows, selected[writes], np.ascontiguousarray(flat).ravel())
+    return basis, scatter
 
 
 def apply_tape(tape, cotangent, shape):
@@ -256,7 +273,7 @@ def apply_tape(tape, cotangent, shape):
         g = cotangent[:, columns]
         if constant:
             g = g.sum(axis=0, keepdims=True)
-        weights.append(np.real(g[:, :, None] * partial).ravel())
+        weights.append(np.real(g[None] * partial).ravel())
         flats.append(flat)
     if not flats:
         return np.zeros(shape)
@@ -286,16 +303,16 @@ def _layout(groups, output_indices, varying_columns, needed_columns):
         selected = np.flatnonzero((output_rows >= start) & (output_rows < start + count))
         local_rows = output_rows[selected] - start
         local_columns = output_columns[selected]
-        varies = varying is None or bool(np.isin(indices, varying).any())
+        varies = varying is None or bool(_np.isin(indices, varying).any())
         if needed is None:
             active = list(range(width))
         else:
-            active = [col for col in range(width) if np.isin(indices[:, col], needed).any()]
+            active = [col for col in range(width) if _np.isin(indices[:, col], needed).any()]
         writes_by_column = {}
-        for column in np.unique(local_columns).tolist():
+        for column in _np.unique(local_columns).tolist():
             writes = np.flatnonzero(local_columns == column)
             writes_by_column[column] = (writes, local_rows[writes])
-        layout.append((function, indices, selected, local_rows, local_columns, varies, active, writes_by_column))
+        layout.append((function, indices, selected, local_rows, local_columns, varies, active, writes_by_column, {}))
         start += count
     _LAYOUTS[key] = (groups, layout)
     return layout

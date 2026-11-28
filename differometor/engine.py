@@ -23,6 +23,7 @@ _NOISE_SCALE = 2 * UNIT_VACUUM * H_PLANCK * F0 * 0.25
 _MAX_PENDING = 8  # forward passes whose backward pass never runs (e.g. loss-only validation)
 
 FAST_PATH = True  # set False to force the general (frequency-major) implementation
+GATHER = True  # set False to build every signal entry before picking the matrix slots
 _tokens = count(1)
 _pending = {}
 
@@ -105,6 +106,70 @@ class Plan:
         # Entry-major fast path: one detector and one carrier row (the common case).
         self.fast_path = detectors == 1 and self.carrier_rows == 1 and FAST_PATH
         self.conjugate_entries = np.flatnonzero(self.signal_conjugate)
+        self.gather = None
+        if self.fast_path and GATHER:
+            try:
+                self.gather = _SignalGather(self)
+            except ValueError:  # an entry feeds several slots: keep the entry-wise route
+                self.gather = None
+
+
+class _SignalGather:
+    """
+    Direct map from component outputs to the matrix slots and right-hand side (fast path).
+
+    The general path builds every signal entry (base values, component outputs, carrier
+    scaling, conjugation) and then picks the entries the solver reads. When each entry feeds
+    at most one slot, the same values come from one gather per target slot:
+    value_t = conj?(scale_t * source_t), with source_t a component output or a base value and
+    scale_t = -carrier[pick] for carrier-scaled entries. The reverse pass mirrors it.
+    """
+
+    def __init__(self, plan):
+        entries = np.concatenate((plan.system_slots, plan.rhs_slots)).astype(np.int64)
+        size = plan.signal_base.size
+        outputs = plan.signal_matrix_indices.reshape(-1).astype(np.int64)
+        placing = plan.signal_carrier_placing.astype(np.int64)
+        for array in (entries, outputs, placing):
+            if np.bincount(array, minlength=size).max(initial=0) > 1:
+                raise ValueError("signal entries are not unique")
+        output_of = np.full(size, -1, dtype=np.int64)
+        output_of[outputs] = np.arange(outputs.size)
+        place_of = np.full(size, -1, dtype=np.int64)
+        place_of[placing] = np.arange(placing.size)
+        source = output_of[entries]
+        self.count = entries.size
+        self.nnz = plan.system_slots.size
+        self.from_output = np.flatnonzero(source >= 0)
+        self.output_index = source[self.from_output]
+        self.from_base = np.flatnonzero(source < 0)
+        self.base = plan.signal_base[entries[self.from_base]][:, None]
+        placed = place_of[entries]
+        self.scaled = np.flatnonzero(placed >= 0)
+        self.picks = plan.signal_carrier_indices[placed[self.scaled]]
+        self.conjugate = np.flatnonzero(plan.signal_conjugate[entries])
+        self.output_count = outputs.size
+
+    def forward(self, coefficients, carrier):
+        """Slot values (count, F) and the unscaled sources of the carrier-scaled slots."""
+        frequency_count = coefficients.shape[0]
+        values = np.empty((self.count, frequency_count), dtype=np.complex128)
+        values[self.from_output] = coefficients.T[self.output_index]
+        values[self.from_base] = self.base
+        sources = values[self.scaled]
+        values[self.scaled] = sources * (-carrier[self.picks])[:, None]
+        values[self.conjugate] = np.conj(values[self.conjugate])
+        return values, sources
+
+    def backward(self, values_bar, sources, carrier, carrier_bar):
+        """Component-output cotangents (F, outputs); adds the carrier part to carrier_bar."""
+        values_bar[self.conjugate] = np.conj(values_bar[self.conjugate])
+        scaled_bar = values_bar[self.scaled]
+        np.add.at(carrier_bar, self.picks, -np.sum(scaled_bar * sources, axis=1))
+        values_bar[self.scaled] = scaled_bar * (-carrier[self.picks])[:, None]
+        output_bar = np.zeros((self.output_count, values_bar.shape[1]), dtype=np.complex128)
+        output_bar[self.output_index] = values_bar[self.from_output]
+        return output_bar.T
 
 
 def _expand(rows, indices, values):
@@ -456,16 +521,23 @@ def _forward_fast(plan, optimized, keep):
     frequency_count = ps.shape[0]
     signal_coefficients, signal_tape = components(real_ps, plan.signal_groups, plan.signal_outputs,
                                                   plan.signal_changing_indices)
-    values0 = np.repeat(plan.signal_base[:, None], frequency_count, axis=1)
-    values0[plan.signal_matrix_indices] = signal_coefficients.T
-    placing, picks = plan.signal_carrier_placing, plan.signal_carrier_indices
-    values = values0.copy()
-    values[placing] = -values0[placing] * carrier[picks][:, None]
-    conj_rows = plan.conjugate_entries
-    values[conj_rows] = np.conj(values[conj_rows])
-    system_values = values[plan.system_slots]  # (nnz, F)
     rhs = np.zeros((plan.size, frequency_count), dtype=np.complex128)
-    rhs[plan.rhs_rows] = values[plan.rhs_slots]
+    if plan.gather is not None:
+        values0 = None
+        slot_values, scaled_sources = plan.gather.forward(signal_coefficients, carrier)
+        system_values = slot_values[:plan.gather.nnz]  # (nnz, F), contiguous
+        rhs[plan.rhs_rows] = slot_values[plan.gather.nnz:]
+    else:
+        scaled_sources = None
+        values0 = np.repeat(plan.signal_base[:, None], frequency_count, axis=1)
+        values0[plan.signal_matrix_indices] = signal_coefficients.T
+        placing, picks = plan.signal_carrier_placing, plan.signal_carrier_indices
+        values = values0.copy()
+        values[placing] = -values0[placing] * carrier[picks][:, None]
+        conj_rows = plan.conjugate_entries
+        values[conj_rows] = np.conj(values[conj_rows])
+        system_values = values[plan.system_slots]  # (nnz, F)
+        rhs[plan.rhs_rows] = values[plan.rhs_slots]
 
     # Detector selection (with homodyne phases) weighted by the carrier: c (N,).
     selection = plan.selection.copy()
@@ -498,7 +570,7 @@ def _forward_fast(plan, optimized, keep):
     _pending[token] = dict(
         fast=True, p=p, pre_link=pre_link, phases=phases, pc=pc, ps=ps, carrier=carrier,
         carrier_factors=carrier_factors,
-        carrier_matrix=carrier_matrix, values0=values0, selection=selection, c_vec=c_vec,
+        carrier_matrix=carrier_matrix, values0=values0, scaled_sources=scaled_sources, selection=selection, c_vec=c_vec,
         solution=solution, weights=weights, factors=factors, system_values=system_values,
         noise_values=noise_values, qw=qw, noise=noise, opt_count=optimized.size,
         carrier_tape=carrier_tape, signal_tape=signal_tape, noise_tape=noise_tape)
@@ -537,25 +609,34 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
         lam = lu.solve_nf(factors, solution_bar, "T")
     q = lu.solve_nf(factors, np.conj(weights_bar), "N")
     r, c = plan.system_rows, plan.system_columns
-    if plan.pair_products is not None:
+    gather = plan.gather
+    carrier_bar = np.asarray(carrier_bar_t, dtype=np.complex128).reshape(-1).copy()  # (CN,)
+    if gather is not None:
+        slot_bar = np.empty((gather.count, frequency_count), dtype=np.complex128)
+        system_bar = slot_bar[:gather.nnz]
+    else:
         system_bar = np.empty((r.size, frequency_count), dtype=np.complex128)
+    if plan.pair_products is not None:
         plan.pair_products(system_bar, frequency_count, r, c, np.ascontiguousarray(lam),
                            solution, weights, np.ascontiguousarray(q))
     else:
-        system_bar = -lam[r] * solution[c] - np.conj(weights[r]) * q[c]  # (nnz, F)
+        system_bar[...] = -lam[r] * solution[c] - np.conj(weights[r]) * q[c]  # (nnz, F)
 
-    values_bar = np.zeros((plan.signal_base.size, frequency_count), dtype=np.complex128)
-    values_bar[plan.system_slots] = system_bar  # slots are unique
-    values_bar[plan.rhs_slots] += lam[plan.rhs_rows]
-    conj_rows = plan.conjugate_entries
-    values_bar[conj_rows] = np.conj(values_bar[conj_rows])
-
-    carrier_bar = np.asarray(carrier_bar_t, dtype=np.complex128).reshape(-1).copy()  # (CN,)
-    placing, picks = plan.signal_carrier_placing, plan.signal_carrier_indices
-    values0_bar = values_bar
-    from_signal = -np.sum(values_bar[placing] * s["values0"][placing], axis=1)
-    values0_bar[placing] = -values_bar[placing] * carrier[picks][:, None]
-    np.add.at(carrier_bar, picks, from_signal)
+    if gather is not None:
+        slot_bar[gather.nnz:] = lam[plan.rhs_rows]
+        output_bar = gather.backward(slot_bar, s["scaled_sources"], carrier, carrier_bar)  # (F, outputs)
+    else:
+        values_bar = np.zeros((plan.signal_base.size, frequency_count), dtype=np.complex128)
+        values_bar[plan.system_slots] = system_bar  # slots are unique
+        values_bar[plan.rhs_slots] += lam[plan.rhs_rows]
+        conj_rows = plan.conjugate_entries
+        values_bar[conj_rows] = np.conj(values_bar[conj_rows])
+        placing, picks = plan.signal_carrier_placing, plan.signal_carrier_indices
+        values0_bar = values_bar
+        from_signal = -np.sum(values_bar[placing] * s["values0"][placing], axis=1)
+        values0_bar[placing] = -values_bar[placing] * carrier[picks][:, None]
+        np.add.at(carrier_bar, picks, from_signal)
+        output_bar = values0_bar[plan.signal_matrix_indices].T
 
     # Detector selection c = [s1*C, conj(s2*C), s3]; its cotangent is conj(q) summed over F.
     selection = s["selection"][0, 0]
@@ -571,7 +652,7 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
         np.add.at(p_bar, plan.qhd_parameter_indices, angle_bar)
 
     ps_shape = s["ps"].shape
-    ps_bar = _host.apply_tape(s["signal_tape"], values0_bar[plan.signal_matrix_indices].T, ps_shape)
+    ps_bar = _host.apply_tape(s["signal_tape"], output_bar, ps_shape)
     ps_bar += _host.apply_tape(s["noise_tape"], noise_values_bar[plan.noise_matrix_indices].T, ps_shape)
     ps_bar[:, plan.signal_changing_indices] = 0
     pc_bar = ps_bar.sum(axis=0, keepdims=True)

@@ -40,6 +40,8 @@ from __future__ import annotations
 
 
 import numpy as np
+
+from differometor import _np
 from differometor._lazy import LazyModule, is_jax_array
 
 jax = LazyModule("jax")
@@ -199,7 +201,7 @@ def _value_layout(matrix, *index_pairs, with_diagonal=False):
         rows.append(pair_rows)
         cols.append(pair_cols)
     width = matrix.shape[1]
-    keys = np.unique(np.concatenate(rows) * width + np.concatenate(cols))
+    keys = _np.unique(np.concatenate(rows) * width + np.concatenate(cols))
     layout_rows, layout_cols = np.divmod(keys, width)
 
     def slots(pair):
@@ -1794,7 +1796,7 @@ def pairs_to_arrays(
 
         if "output_row_indices" in instruction:
             signal_arrays["output_row_indices"].append(instruction["output_row_indices"].flatten() + signal_component_number)
-            individual_rows = len(np.unique(instruction["output_row_indices"]))
+            individual_rows = len(_np.unique(instruction["output_row_indices"]))
             signal_component_number += individual_rows
         else:
             signal_arrays["output_row_indices"].append(np.ones(len(instruction["output_column_indices"])) * signal_component_number)
