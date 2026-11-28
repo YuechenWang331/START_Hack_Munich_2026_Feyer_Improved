@@ -144,7 +144,7 @@ _FUNCTIONS = _numpy_component_functions()
 
 
 def _evaluate(parameters, groups, output_indices, cotangent=None, varying_columns=None,
-              needed_columns=None):
+              needed_columns=None, by_output=False):
     """
     Evaluate every component group over all parameter rows (or its reverse pass).
 
@@ -160,7 +160,8 @@ def _evaluate(parameters, groups, output_indices, cotangent=None, varying_column
     batch_size = parameters.shape[0]
     layout = _layout(groups, output_indices, varying_columns, needed_columns)
     if cotangent is None:
-        coefficients = np.empty((batch_size, np.asarray(output_indices[0]).size), dtype=np.complex128)
+        n_out = np.asarray(output_indices[0]).size
+        coefficients = np.empty((n_out, batch_size) if by_output else (batch_size, n_out), dtype=np.complex128)
     else:
         cotangent = np.asarray(cotangent)
         gradient = np.zeros_like(parameters)
@@ -173,7 +174,10 @@ def _evaluate(parameters, groups, output_indices, cotangent=None, varying_column
         if cotangent is None:
             outputs = function(tuple(np.moveaxis(inputs, -1, 0)))
             values = np.stack([np.broadcast_to(x, (rows_in, count)) for x in outputs], axis=-1)
-            coefficients[:, selected] = values[:, local_rows, local_columns]
+            if by_output:
+                coefficients[selected] = values[:, local_rows, local_columns].T
+            else:
+                coefficients[:, selected] = values[:, local_rows, local_columns]
         else:
             if not active:
                 continue
@@ -204,7 +208,8 @@ def _evaluate(parameters, groups, output_indices, cotangent=None, varying_column
     return coefficients if cotangent is None else gradient
 
 
-def evaluate_with_tape(parameters, groups, output_indices, varying_columns=None, needed_columns=None):
+def evaluate_with_tape(parameters, groups, output_indices, varying_columns=None, needed_columns=None,
+                       by_output=False):
     """
     Forward evaluation that also records the local derivatives the reverse pass needs.
 
@@ -217,7 +222,9 @@ def evaluate_with_tape(parameters, groups, output_indices, varying_columns=None,
     parameters = np.asarray(parameters)
     batch_size, width_params = parameters.shape
     layout = _layout(groups, output_indices, varying_columns, needed_columns)
-    coefficients = np.empty((batch_size, np.asarray(output_indices[0]).size), dtype=np.complex128)
+    n_out = np.asarray(output_indices[0]).size
+    # by_output: coefficients stored (outputs, batch), so callers gather whole rows.
+    coefficients = np.empty((n_out, batch_size) if by_output else (batch_size, n_out), dtype=np.complex128)
     tape = []
     for function, indices, selected, local_rows, local_columns, varies, active, writes_by_column, cache in layout:
         count, width = indices.shape
@@ -227,7 +234,10 @@ def evaluate_with_tape(parameters, groups, output_indices, varying_columns=None,
         if not active:
             outputs = function(tuple(np.moveaxis(inputs, -1, 0)))
             values = np.stack([np.broadcast_to(x, (rows_in, count)) for x in outputs], axis=-1)
-            coefficients[:, selected] = values[:, local_rows, local_columns]
+            if by_output:
+                coefficients[selected] = values[:, local_rows, local_columns].T
+            else:
+                coefficients[:, selected] = values[:, local_rows, local_columns]
             continue
         key = (rows_in, width_params)
         prepared = cache.get(key)
@@ -240,7 +250,10 @@ def evaluate_with_tape(parameters, groups, output_indices, varying_columns=None,
         outputs = function(dual_inputs)
         values = np.stack([np.broadcast_to(o.value if isinstance(o, _Dual) else o, (rows_in, count))
                            for o in outputs], axis=-1)
-        coefficients[:, selected] = values[:, local_rows, local_columns]
+        if by_output:
+            coefficients[selected] = values[:, local_rows, local_columns].T
+        else:
+            coefficients[:, selected] = values[:, local_rows, local_columns]
         n_active = len(active)
         for column, output in enumerate(outputs):
             if not isinstance(output, _Dual) or column not in scatter:

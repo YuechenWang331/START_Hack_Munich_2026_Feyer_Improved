@@ -114,10 +114,10 @@ class Plan:
                 self.gather = None
 
 
-def _slot_kernel():
-    """The C kernel's slot_reverse, or None (older build or no C compiler)."""
+def _slot_kernel(name="slot_reverse"):
+    """A slot function of the C kernel, or None (older build or no C compiler)."""
     from differometor import static_lu
-    return getattr(static_lu._kernel, "slot_reverse", None) if static_lu._kernel is not None else None
+    return getattr(static_lu._kernel, name, None) if static_lu._kernel is not None else None
 
 
 class _SignalGather:
@@ -150,6 +150,10 @@ class _SignalGather:
         self.output_index = source[self.from_output]
         self.from_base = np.flatnonzero(source < 0)
         self.base = plan.signal_base[entries[self.from_base]][:, None]
+        self.base_values = np.ascontiguousarray(self.base[:, 0], dtype=np.complex128)
+        self.from_output = self.from_output.astype(np.int64)
+        self.output_index = np.ascontiguousarray(self.output_index, dtype=np.int64)
+        self.from_base = self.from_base.astype(np.int64)
         placed = place_of[entries]
         self.scaled = np.flatnonzero(placed >= 0)
         self.picks = plan.signal_carrier_indices[placed[self.scaled]]
@@ -163,9 +167,16 @@ class _SignalGather:
 
     def forward(self, coefficients, carrier):
         """Slot values (count, F) and the unscaled sources of the carrier-scaled slots."""
-        frequency_count = coefficients.shape[0]
+        frequency_count = coefficients.shape[1]
         values = np.empty((self.count, frequency_count), dtype=np.complex128)
-        values[self.from_output] = coefficients.T[self.output_index]
+        kernel = _slot_kernel("slot_forward")
+        if kernel is not None and coefficients.flags.c_contiguous:
+            sources = np.empty((self.scaled.size, frequency_count), dtype=np.complex128)
+            kernel(values, frequency_count, self.from_output, self.output_index, coefficients,
+                   self.from_base, self.base_values, self.scaled, self.picks,
+                   np.ascontiguousarray(carrier, dtype=np.complex128), sources, self.conjugate)
+            return values, sources
+        values[self.from_output] = coefficients[self.output_index]  # coefficients: (outputs, F)
         values[self.from_base] = self.base
         sources = values[self.scaled]
         values[self.scaled] = sources * (-carrier[self.picks])[:, None]
@@ -513,10 +524,11 @@ def _forward_fast(plan, optimized, keep):
     optimized, p, pre_link, phases = _prepare_parameters(plan, optimized)
     evaluate = _host.evaluate_with_tape if keep else None
 
-    def components(rows, groups, outputs, varying=None):
+    def components(rows, groups, outputs, varying=None, by_output=False):
         if keep:
-            return evaluate(rows, groups, outputs, varying_columns=varying, needed_columns=plan.needed_columns)
-        return _host._evaluate(rows, groups, outputs, varying_columns=varying), None
+            return evaluate(rows, groups, outputs, varying_columns=varying, needed_columns=plan.needed_columns,
+                            by_output=by_output)
+        return _host._evaluate(rows, groups, outputs, varying_columns=varying, by_output=by_output), None
 
     # Carrier (one row): dense solve.
     pc = _expand(p, plan.carrier_changing_indices, plan.carrier_changing_values)
@@ -537,8 +549,9 @@ def _forward_fast(plan, optimized, keep):
     ps = _expand(pc, plan.signal_changing_indices, plan.signal_changing_values)
     real_ps = np.real(ps)
     frequency_count = ps.shape[0]
+    # Output-major (outputs, F) when the gather reads whole rows; (F, outputs) otherwise.
     signal_coefficients, signal_tape = components(real_ps, plan.signal_groups, plan.signal_outputs,
-                                                  plan.signal_changing_indices)
+                                                  plan.signal_changing_indices, by_output=plan.gather is not None)
     rhs = np.zeros((plan.size, frequency_count), dtype=np.complex128)
     if plan.gather is not None:
         values0 = None

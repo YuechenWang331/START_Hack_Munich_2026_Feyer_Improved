@@ -435,6 +435,34 @@ def _beamsplitter_matrix_np(loss, reflectivity, tuning, frequency, refractive_in
     )
 
 
+def _expand_sidebands(rows, cols, n, values, more_values):
+    """
+    Sideband expansion of set_instructions in one gather (same result, fewer NumPy calls).
+
+    Entries in the appended signal block are shifted past the duplicated carrier block (in place,
+    as before); entries touching the carrier block are then duplicated for the second sideband,
+    appended in the order: row-only, column-only, row-and-column.
+    """
+    only_row = (rows < n) & (cols >= n)
+    only_column = (cols < n) & (rows >= n)
+    both = (rows < n) & (cols < n)
+    pure = (rows >= n) & (cols >= n)
+    cols[pure] += n
+    rows[pure] += n
+    cols[only_row] += n
+    rows[only_column] += n
+    r_idx, c_idx, b_idx = np.flatnonzero(only_row), np.flatnonzero(only_column), np.flatnonzero(both)
+    if r_idx.size == 0 and c_idx.size == 0 and b_idx.size == 0:
+        return (rows.copy(), cols.copy(), values.copy(),
+                more_values.copy() if more_values is not None else None)
+    select = np.concatenate((np.arange(rows.size), r_idx, c_idx, b_idx))
+    zero, shift = np.zeros(rows.size, dtype=np.int64), np.full(1, n, dtype=np.int64)
+    add_rows = np.concatenate((zero, np.repeat(shift, r_idx.size), np.zeros(c_idx.size, dtype=np.int64), np.repeat(shift, b_idx.size)))
+    add_cols = np.concatenate((zero, np.zeros(r_idx.size, dtype=np.int64), np.repeat(shift, c_idx.size), np.repeat(shift, b_idx.size)))
+    return (rows[select] + add_rows.astype(rows.dtype), cols[select] + add_cols.astype(cols.dtype),
+            values[select], more_values[select] if more_values is not None else None)
+
+
 def set_instructions(
     instructions: dict,
     node: str,
@@ -529,149 +557,15 @@ def set_instructions(
         # appropriately to also exist in the second sideband block. Entries that already live
         # in the appended signal block must be shifted because the carrier block is duplicated.
 
-        only_row_mask = (system_matrix_row_indices < system_size_for_sidebands) & (
-            system_matrix_column_indices >= system_size_for_sidebands
-        )
-        only_column_mask = (system_matrix_column_indices < system_size_for_sidebands) & (
-            system_matrix_row_indices >= system_size_for_sidebands
-        )
-        row_and_column_mask = (system_matrix_row_indices < system_size_for_sidebands) & (
-            system_matrix_column_indices < system_size_for_sidebands
-        )
-        pure_signal_mask = (system_matrix_row_indices >= system_size_for_sidebands) & (
-            system_matrix_column_indices >= system_size_for_sidebands
-        )
-
-        # Shift indices for entries that belong to the appended signal block.
-        system_matrix_column_indices[pure_signal_mask] += system_size_for_sidebands
-        system_matrix_row_indices[pure_signal_mask] += system_size_for_sidebands
-
-        # Shift the side that references the appended signal block in mixed entries.
-        system_matrix_column_indices[only_row_mask] += system_size_for_sidebands
-        system_matrix_row_indices[only_column_mask] += system_size_for_sidebands
-
-        new_system_matrix_row_indices = system_matrix_row_indices.copy()
-        new_system_matrix_column_indices = system_matrix_column_indices.copy()
-        new_output_column_indices = output_column_indices.copy()
-        new_output_row_indices = output_row_indices.copy() if output_row_indices is not None else None
-
-        # Duplicate entries for the second sideband where needed.
-        if only_row_mask.any():
-            new_system_matrix_row_indices = np.concatenate(
-                [new_system_matrix_row_indices, system_matrix_row_indices[only_row_mask] + system_size_for_sidebands]
-            )
-            new_system_matrix_column_indices = np.concatenate(
-                [new_system_matrix_column_indices, system_matrix_column_indices[only_row_mask]]
-            )
-            new_output_column_indices = np.concatenate(
-                [new_output_column_indices, output_column_indices[only_row_mask]]
-            )
-            if output_row_indices is not None:
-                new_output_row_indices = np.concatenate([new_output_row_indices, output_row_indices[only_row_mask]])
-
-        if only_column_mask.any():
-            new_system_matrix_column_indices = np.concatenate(
-                [
-                    new_system_matrix_column_indices,
-                    system_matrix_column_indices[only_column_mask] + system_size_for_sidebands,
-                ]
-            )
-            new_system_matrix_row_indices = np.concatenate(
-                [new_system_matrix_row_indices, system_matrix_row_indices[only_column_mask]]
-            )
-            new_output_column_indices = np.concatenate(
-                [new_output_column_indices, output_column_indices[only_column_mask]]
-            )
-            if output_row_indices is not None:
-                new_output_row_indices = np.concatenate([new_output_row_indices, output_row_indices[only_column_mask]])
-
-        if row_and_column_mask.any():
-            new_system_matrix_column_indices = np.concatenate(
-                [
-                    new_system_matrix_column_indices,
-                    system_matrix_column_indices[row_and_column_mask] + system_size_for_sidebands,
-                ]
-            )
-            new_system_matrix_row_indices = np.concatenate(
-                [
-                    new_system_matrix_row_indices,
-                    system_matrix_row_indices[row_and_column_mask] + system_size_for_sidebands,
-                ]
-            )
-            new_output_column_indices = np.concatenate(
-                [new_output_column_indices, output_column_indices[row_and_column_mask]]
-            )
-            if output_row_indices is not None:
-                new_output_row_indices = np.concatenate([new_output_row_indices, output_row_indices[row_and_column_mask]])
-
-        output_column_indices = new_output_column_indices
-        output_row_indices = new_output_row_indices
-        system_matrix_row_indices = new_system_matrix_row_indices
-        system_matrix_column_indices = new_system_matrix_column_indices
+        (system_matrix_row_indices, system_matrix_column_indices, output_column_indices,
+         output_row_indices) = _expand_sidebands(
+            system_matrix_row_indices, system_matrix_column_indices, system_size_for_sidebands,
+            output_column_indices, output_row_indices)
 
         # Apply the same duplication and shifting logic to carrier-index instructions.
         if carrier_indices is not None:
-            only_row_mask = (carrier_row_indices < system_size_for_sidebands) & (
-                carrier_column_indices >= system_size_for_sidebands
-            )
-            only_column_mask = (carrier_column_indices < system_size_for_sidebands) & (
-                carrier_row_indices >= system_size_for_sidebands
-            )
-            row_and_column_mask = (carrier_row_indices < system_size_for_sidebands) & (
-                carrier_column_indices < system_size_for_sidebands
-            )
-            pure_signal_mask = (carrier_row_indices >= system_size_for_sidebands) & (
-                carrier_column_indices >= system_size_for_sidebands
-            )
-
-            carrier_column_indices[pure_signal_mask] += system_size_for_sidebands
-            carrier_row_indices[pure_signal_mask] += system_size_for_sidebands
-            carrier_column_indices[only_row_mask] += system_size_for_sidebands
-            carrier_row_indices[only_column_mask] += system_size_for_sidebands
-
-            new_carrier_row_indices = carrier_row_indices.copy()
-            new_carrier_column_indices = carrier_column_indices.copy()
-            new_carrier_indices = carrier_indices.copy()
-
-            if only_row_mask.any():
-                new_carrier_row_indices = np.concatenate(
-                    [new_carrier_row_indices, carrier_row_indices[only_row_mask] + system_size_for_sidebands]
-                )
-                new_carrier_column_indices = np.concatenate(
-                    [new_carrier_column_indices, carrier_column_indices[only_row_mask]]
-                )
-                new_carrier_indices = np.concatenate([new_carrier_indices, carrier_indices[only_row_mask]])
-
-            if only_column_mask.any():
-                new_carrier_column_indices = np.concatenate(
-                    [
-                        new_carrier_column_indices,
-                        carrier_column_indices[only_column_mask] + system_size_for_sidebands,
-                    ]
-                )
-                new_carrier_row_indices = np.concatenate(
-                    [new_carrier_row_indices, carrier_row_indices[only_column_mask]]
-                )
-                new_carrier_indices = np.concatenate([new_carrier_indices, carrier_indices[only_column_mask]])
-
-            if row_and_column_mask.any():
-                new_carrier_column_indices = np.concatenate(
-                    [
-                        new_carrier_column_indices,
-                        carrier_column_indices[row_and_column_mask] + system_size_for_sidebands,
-                    ]
-                )
-                new_carrier_row_indices = np.concatenate(
-                    [
-                        new_carrier_row_indices,
-                        carrier_row_indices[row_and_column_mask] + system_size_for_sidebands,
-                    ]
-                )
-                new_carrier_indices = np.concatenate([new_carrier_indices, carrier_indices[row_and_column_mask]])
-
-            carrier_indices = new_carrier_indices
-            carrier_row_indices = new_carrier_row_indices
-            carrier_column_indices = new_carrier_column_indices
+            carrier_row_indices, carrier_column_indices, carrier_indices, _ = _expand_sidebands(
+                carrier_row_indices, carrier_column_indices, system_size_for_sidebands, carrier_indices, None)
 
     assert (
         function_input_indices.shape[1] == function_input_indices_shape
@@ -993,7 +887,7 @@ def build(setup: Setup):
 
     # Carrier matrix: identity on the left block, with a separate right-hand-side column.
     carrier_matrix = np.zeros((system_size, system_size + 1), dtype=complex)
-    carrier_matrix[:, :system_size] = np.eye(system_size, dtype=complex)
+    carrier_matrix[np.arange(system_size), np.arange(system_size)] = 1.0  # identity block, no dense eye
 
     # Ensure signal_size is at least 1 to avoid conditional logic later.
     if signal_size == 0:

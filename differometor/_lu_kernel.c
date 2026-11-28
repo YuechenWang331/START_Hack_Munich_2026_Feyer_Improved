@@ -494,7 +494,62 @@ t0: PyBuffer_Release(&b_out);
     Py_RETURN_NONE;
 }
 
+/* ------------------------------------------------------------------------------------------
+ * slot_forward(values, F, from_output, output_index, coef, from_base, base, scaled, picks,
+ *              carrier, sources, conj_rows)
+ *   values[from_output[k]] = coef[output_index[k]]  (rows of F complex values)
+ *   values[from_base[k]]   = base[k]
+ *   sources[j] = values[scaled[j]];  values[scaled[j]] *= -carrier[picks[j]]
+ *   values[r] = conj(values[r]) for r in conj_rows
+ * ------------------------------------------------------------------------------------------ */
+static PyObject *slot_forward(PyObject *self, PyObject *args) {
+    PyObject *o[11];
+    Py_ssize_t F;
+    if (!PyArg_ParseTuple(args, "OnOOOOOOOOOO", &o[0], &F, &o[1], &o[2], &o[3], &o[4], &o[5], &o[6], &o[7],
+                          &o[8], &o[9], &o[10])) return NULL;
+    Py_buffer b[11];
+    const int writable[11] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0};
+    const int item[11] = {16, 8, 8, 16, 8, 16, 8, 8, 16, 16, 8};
+    const char *names[11] = {"values", "from_output", "output_index", "coef", "from_base", "base", "scaled",
+                             "picks", "carrier", "sources", "conj_rows"};
+    int got = 0;
+    for (; got < 11; got++)
+        if (get_buffer(o[got], &b[got], writable[got], item[got], names[got])) break;
+    if (got == 11) {
+        double *values = b[0].buf, *sources = b[9].buf;
+        const int64_t *fo = b[1].buf, *oi = b[2].buf, *fb = b[4].buf, *sc = b[6].buf, *pk = b[7].buf, *cr = b[10].buf;
+        const double *coef = b[3].buf, *base = b[5].buf, *car = b[8].buf;
+        Py_ssize_t no = b[1].len / 8, nb = b[4].len / 8, ns = b[6].len / 8, nc = b[10].len / 8;
+        Py_BEGIN_ALLOW_THREADS
+        for (Py_ssize_t k = 0; k < no; k++)
+            memcpy(values + 2 * fo[k] * F, coef + 2 * oi[k] * F, (size_t)(2 * F) * sizeof(double));
+        for (Py_ssize_t k = 0; k < nb; k++) {
+            double *row = values + 2 * fb[k] * F;
+            for (Py_ssize_t f = 0; f < F; f++) { row[2 * f] = base[2 * k]; row[2 * f + 1] = base[2 * k + 1]; }
+        }
+        for (Py_ssize_t j = 0; j < ns; j++) {
+            double *row = values + 2 * sc[j] * F, *src = sources + 2 * j * F;
+            memcpy(src, row, (size_t)(2 * F) * sizeof(double));
+            double mr = -car[2 * pk[j]], mi = -car[2 * pk[j] + 1];
+            for (Py_ssize_t f = 0; f < F; f++) {
+                double xr = row[2 * f], xi = row[2 * f + 1];
+                row[2 * f] = xr * mr - xi * mi;
+                row[2 * f + 1] = xr * mi + xi * mr;
+            }
+        }
+        for (Py_ssize_t k = 0; k < nc; k++) {
+            double *row = values + 2 * cr[k] * F;
+            for (Py_ssize_t f = 0; f < F; f++) row[2 * f + 1] = -row[2 * f + 1];
+        }
+        Py_END_ALLOW_THREADS
+    }
+    for (int i = 0; i < got; i++) PyBuffer_Release(&b[i]);
+    if (PyErr_Occurred()) return NULL;
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
+    {"slot_forward", slot_forward, METH_VARARGS, "Matrix slot values from component outputs (gather, carrier scaling, conjugates)."},
     {"tape_add", tape_add, METH_VARARGS, "Accumulate one derivative-tape entry into a gradient."},
     {"slot_reverse", slot_reverse, METH_VARARGS, "Reverse of the slot gather (conjugates, carrier scaling)."},
     {"analyze", analyze, METH_VARARGS, "Symbolic analysis (ordering, fill, slots, elimination program)."},
