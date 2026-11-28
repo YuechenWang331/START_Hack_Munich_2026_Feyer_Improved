@@ -69,9 +69,17 @@ class Plan:
         self.sum_by_column = SegmentSum(self.system_columns, self.size)
         self.noise_sum_rows = SegmentSum(self.noise_rows, self.size)
         self.noise_sum_columns = SegmentSum(self.noise_columns, self.size)
-        # Parameter columns whose gradient is ever read: optimized values and linked outputs.
-        self.needed_columns = np.unique(np.concatenate(
-            (self.opt_parameter_indices, self.indices_to_link))).astype(np.int64)
+        # Parameter columns whose gradient is ever read: optimized values, plus linked outputs
+        # whose input is needed (the builder's identity placeholder links 0 -> 0).
+        needed = set(self.opt_parameter_indices.tolist())
+        changed = True
+        while changed:
+            changed = False
+            for source, target in zip(self.linked_indices.tolist(), self.indices_to_link.tolist()):
+                if source in needed and target not in needed and target != source:
+                    needed.add(target)
+                    changed = True
+        self.needed_columns = np.array(sorted(needed), dtype=np.int64)
         self.carrier_rows = self.carrier_changing_values.shape[1]
         detectors = self.selection.shape[0]
         self.noise_shape = (detectors, self.frequency_count)
@@ -178,7 +186,7 @@ def forward(plan, optimized, keep=True):
     _pending[token] = dict(
         p=p, pre_link=pre_link, phases=phases, pc=pc, ps=ps, carrier_matrices=carrier_matrices,
         carrier=carrier, values0=values0, selection=selection, solution=solution, weights=weights,
-        factors=factors, system_values=system_values, noise_values=noise_values, qw=qw, noise=noise, noise_shape=noise.shape, opt_count=optimized.size)
+        factors=factors, system_values=system_values, adjoint_rhs=adjoint_rhs, noise_values=noise_values, qw=qw, noise=noise, noise_shape=noise.shape, opt_count=optimized.size)
     while len(_pending) > _MAX_PENDING:
         _pending.pop(next(iter(_pending)))
     return carrier.T, solution.T, np.squeeze(noise), token
@@ -239,8 +247,10 @@ def backward(plan, token, carrier_bar_t, signal_bar_t, noise_bar, optimized=None
     solution_bar = np.asarray(signal_bar_t).T
     r, c = plan.system_rows, plan.system_columns
     lu, factors, system_values = plan.static_lu, s["factors"], s["system_values"]
-    lam = _refine(plan, lu, factors, system_values, solution_bar,
-                  lu.solve(factors, solution_bar, "T"), "T")
+    lam = _adjoint_from_weights(solution_bar, s["adjoint_rhs"], weights)
+    if lam is None:
+        lam = _refine(plan, lu, factors, system_values, solution_bar,
+                      lu.solve(factors, solution_bar, "T"), "T")
     if weights.shape[-1] == 1:
         q = _refine(plan, lu, factors, system_values, np.conj(weights_bar[..., 0]),
                     lu.solve(factors, np.conj(weights_bar[..., 0]), "N"), "N")
@@ -315,6 +325,29 @@ def backward(plan, token, carrier_bar_t, signal_bar_t, noise_bar, optimized=None
     gradient = np.zeros(s["opt_count"])
     np.add.at(gradient, plan.opt_value_indices, p_bar[plan.opt_parameter_indices])
     return gradient
+
+
+def _adjoint_from_weights(solution_bar, adjoint_rhs, weights):
+    """
+    Reuse the detector weights for A^T lam = x_bar when x_bar_f = alpha_f * conj(c_f).
+
+    The forward pass solved A^H w = c. Conjugating gives A^T conj(w) = conj(c), so whenever the
+    signal cotangent is proportional to conj(c) at every frequency (a readout at the detector's
+    own ports, as for the sensitivity), lam = alpha * conj(w) without another solve. The
+    proportionality is checked; any other cotangent falls back to a normal solve (None).
+    """
+    if adjoint_rhs.shape[-1] != 1:
+        return None
+    c = adjoint_rhs[..., 0]
+    norm = np.sum(np.abs(c) ** 2, axis=1)
+    if np.any(norm == 0):
+        return None
+    alpha = np.sum(solution_bar * c, axis=1) / norm
+    residual = solution_bar - alpha[:, None] * np.conj(c)
+    scale = np.sqrt(np.sum(np.abs(solution_bar) ** 2, axis=1))
+    if np.any(np.sqrt(np.sum(np.abs(residual) ** 2, axis=1)) > 1e-13 * np.maximum(scale, 1e-300)):
+        return None
+    return alpha[:, None] * np.conj(weights[..., 0])
 
 
 def _reduce_rows(values, rows):

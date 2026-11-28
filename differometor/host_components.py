@@ -155,26 +155,17 @@ def _evaluate(parameters, groups, output_indices, cotangent=None, varying_column
     columns are formed (others are never read by the caller); groups without any are skipped.
     """
     parameters = np.asarray(parameters)
-    output_rows, output_columns = map(np.asarray, output_indices)
     batch_size = parameters.shape[0]
+    layout = _layout(groups, output_indices, varying_columns, needed_columns)
     if cotangent is None:
-        coefficients = np.empty((batch_size, output_rows.size), dtype=np.complex128)
+        coefficients = np.empty((batch_size, np.asarray(output_indices[0]).size), dtype=np.complex128)
     else:
         cotangent = np.asarray(cotangent)
         gradient = np.zeros_like(parameters)
-    varying = None if varying_columns is None else np.asarray(varying_columns)
-    needed = None if needed_columns is None else np.asarray(needed_columns)
 
-    start = 0
-    for function, indices in zip(_FUNCTIONS, groups):
-        indices = np.asarray(indices)
+    for function, indices, selected, local_rows, local_columns, varies, active, writes_by_column in layout:
         count, width = indices.shape
-        if not count:
-            continue
-        selected = (output_rows >= start) & (output_rows < start + count)
-        local_rows = output_rows[selected] - start
-        local_columns = output_columns[selected]
-        constant = batch_size > 1 and varying is not None and not np.isin(indices, varying).any()
+        constant = batch_size > 1 and not varies
         rows_in = 1 if constant else batch_size
         inputs = parameters[:rows_in, indices]
         if cotangent is None:
@@ -182,13 +173,8 @@ def _evaluate(parameters, groups, output_indices, cotangent=None, varying_column
             values = np.stack([np.broadcast_to(x, (rows_in, count)) for x in outputs], axis=-1)
             coefficients[:, selected] = values[:, local_rows, local_columns]
         else:
-            if needed is None:
-                active = list(range(width))
-            else:
-                active = [col for col in range(width) if np.isin(indices[:, col], needed).any()]
-                if not active:
-                    start += count
-                    continue
+            if not active:
+                continue
             group_cotangent = cotangent[:, selected]
             if constant:
                 group_cotangent = group_cotangent.sum(axis=0, keepdims=True)
@@ -200,10 +186,9 @@ def _evaluate(parameters, groups, output_indices, cotangent=None, varying_column
             outputs = function(dual_inputs)
             columns_used = indices[:, active]  # (count, n_active) parameter columns
             for column, output in enumerate(outputs):
-                if not isinstance(output, _Dual):
+                if not isinstance(output, _Dual) or column not in writes_by_column:
                     continue
-                writes = local_columns == column
-                rows = local_rows[writes]
+                writes, rows = writes_by_column[column]
                 direction = np.broadcast_to(output.derivative, (n_active, rows_in, count))
                 partial = np.moveaxis(direction[:, :, rows], 0, -1)
                 # The input is real and JAX complex cotangents are bilinear. Outputs can be
@@ -214,8 +199,44 @@ def _evaluate(parameters, groups, output_indices, cotangent=None, varying_column
                 gradient[:rows_in] += np.bincount(flat, weights=contributions.ravel(),
                                                   minlength=rows_in * gradient.shape[1]
                                                   ).reshape(rows_in, gradient.shape[1])
-        start += count
     return coefficients if cotangent is None else gradient
+
+
+_LAYOUTS = {}
+
+
+def _layout(groups, output_indices, varying_columns, needed_columns):
+    """Per-group output selection, frequency dependence and needed inputs, computed once."""
+    key = (id(groups), id(output_indices), id(varying_columns), id(needed_columns))
+    cached = _LAYOUTS.get(key)
+    if cached is not None and cached[0] is groups:
+        return cached[1]
+    output_rows, output_columns = map(np.asarray, output_indices)
+    varying = None if varying_columns is None else np.asarray(varying_columns)
+    needed = None if needed_columns is None else np.asarray(needed_columns)
+    layout = []
+    start = 0
+    for function, indices in zip(_FUNCTIONS, groups):
+        indices = np.asarray(indices)
+        count, width = indices.shape
+        if not count:
+            continue
+        selected = np.flatnonzero((output_rows >= start) & (output_rows < start + count))
+        local_rows = output_rows[selected] - start
+        local_columns = output_columns[selected]
+        varies = varying is None or bool(np.isin(indices, varying).any())
+        if needed is None:
+            active = list(range(width))
+        else:
+            active = [col for col in range(width) if np.isin(indices[:, col], needed).any()]
+        writes_by_column = {}
+        for column in np.unique(local_columns).tolist():
+            writes = np.flatnonzero(local_columns == column)
+            writes_by_column[column] = (writes, local_rows[writes])
+        layout.append((function, indices, selected, local_rows, local_columns, varies, active, writes_by_column))
+        start += count
+    _LAYOUTS[key] = (groups, layout)
+    return layout
 
 
 def _forward_host(parameters, groups, output_indices):
