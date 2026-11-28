@@ -1,5 +1,5 @@
 from differometor.setups import Setup
-from differometor.components import power_detector, signal_detector
+from differometor.detectors import power_detector, signal_detector
 
 
 _SIMULATE_NAMES = ("run", "run_build_step", "run_simulation_step", "simulate", "run_setups")
