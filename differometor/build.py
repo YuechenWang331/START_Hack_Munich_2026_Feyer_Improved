@@ -437,30 +437,43 @@ def _beamsplitter_matrix_np(loss, reflectivity, tuning, frequency, refractive_in
 
 def _expand_sidebands(rows, cols, n, values, more_values):
     """
-    Sideband expansion of set_instructions in one gather (same result, fewer NumPy calls).
+    Sideband expansion of set_instructions on Python lists (the arrays hold a handful of
+    entries, where ~35 small NumPy calls cost more than the work). Same result as before.
 
-    Entries in the appended signal block are shifted past the duplicated carrier block (in place,
-    as before); entries touching the carrier block are then duplicated for the second sideband,
-    appended in the order: row-only, column-only, row-and-column.
+    Entries in the appended signal block are shifted past the duplicated carrier block (in place
+    on the given arrays, as before); entries touching the carrier block are then duplicated for
+    the second sideband, appended in the order: row-only, column-only, row-and-column.
     """
-    only_row = (rows < n) & (cols >= n)
-    only_column = (cols < n) & (rows >= n)
-    both = (rows < n) & (cols < n)
-    pure = (rows >= n) & (cols >= n)
-    cols[pure] += n
-    rows[pure] += n
-    cols[only_row] += n
-    rows[only_column] += n
-    r_idx, c_idx, b_idx = np.flatnonzero(only_row), np.flatnonzero(only_column), np.flatnonzero(both)
-    if r_idx.size == 0 and c_idx.size == 0 and b_idx.size == 0:
-        return (rows.copy(), cols.copy(), values.copy(),
-                more_values.copy() if more_values is not None else None)
-    select = np.concatenate((np.arange(rows.size), r_idx, c_idx, b_idx))
-    zero, shift = np.zeros(rows.size, dtype=np.int64), np.full(1, n, dtype=np.int64)
-    add_rows = np.concatenate((zero, np.repeat(shift, r_idx.size), np.zeros(c_idx.size, dtype=np.int64), np.repeat(shift, b_idx.size)))
-    add_cols = np.concatenate((zero, np.zeros(r_idx.size, dtype=np.int64), np.repeat(shift, c_idx.size), np.repeat(shift, b_idx.size)))
-    return (rows[select] + add_rows.astype(rows.dtype), cols[select] + add_cols.astype(cols.dtype),
-            values[select], more_values[select] if more_values is not None else None)
+    r, c = rows.tolist(), cols.tolist()
+    vals = values.tolist()
+    more = more_values.tolist() if more_values is not None else None
+    out_r, out_c = [], []
+    dup_r, dup_c, dup_b = [], [], []
+    for k, (row, col) in enumerate(zip(r, c)):
+        if row < n and col >= n:      # only the row is in the carrier block
+            col += n
+            dup_r.append(k)
+        elif col < n and row >= n:    # only the column
+            row += n
+            dup_c.append(k)
+        elif row < n and col < n:     # both
+            dup_b.append(k)
+        else:                         # appended signal block
+            row += n
+            col += n
+        out_r.append(row)
+        out_c.append(col)
+    if out_r != r:
+        rows[:] = out_r
+    if out_c != c:
+        cols[:] = out_c
+    order = list(range(len(r))) + dup_r + dup_c + dup_b
+    new_r = out_r + [out_r[k] + n for k in dup_r] + [out_r[k] for k in dup_c] + [out_r[k] + n for k in dup_b]
+    new_c = out_c + [out_c[k] for k in dup_r] + [out_c[k] + n for k in dup_c] + [out_c[k] + n for k in dup_b]
+    return (np.array(new_r, dtype=rows.dtype), np.array(new_c, dtype=cols.dtype),
+            np.array([vals[k] for k in order], dtype=values.dtype).reshape((len(order),) + values.shape[1:]),
+            np.array([more[k] for k in order], dtype=more_values.dtype).reshape((len(order),) + more_values.shape[1:])
+            if more_values is not None else None)
 
 
 def set_instructions(
