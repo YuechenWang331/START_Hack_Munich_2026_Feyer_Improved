@@ -38,10 +38,13 @@ or block-shift errors are difficult to debug in linearized optical simulations.
 """
 
 import numpy as np
+import jax
 import jax.numpy as jnp
 from differometor.setups import Setup
 from collections import defaultdict
 from differometor.components import (
+    C_LIGHT,
+    F0,
     F,
     DEFAULT_REFRACTIVE_INDEX,
     DEFAULT_PROPERTIES,
@@ -89,6 +92,254 @@ Notes
 - This is module-level state. If you build multiple setups in the same process and rely on
   strict reproducibility of indices, you should reset this list before each build.
 """
+
+
+def _device_array(value, dtype=None) -> jnp.ndarray:
+    """
+    Convert host data to a JAX array without compiling anything.
+
+    `jnp.array(x, dtype=...)` runs an eager convert op, which makes XLA compile a
+    tiny program per dtype/shape (~5 ms each, dozens per build). Converting with
+    NumPy first and then handing the buffer to JAX gives the same dtype and values.
+    """
+    return jnp.asarray(np.asarray(value, dtype=dtype))
+
+
+def _group_by_function(function_input_indices, function_indices, output_indices):
+    """
+    Regroup component-function calls by function type, at build time.
+
+    `simulate.update` used to evaluate `lax.switch(FUNCTIONS)` for every call. Under
+    `vmap` that evaluates all 19 component functions for every matrix entry, which makes
+    the forward and gradient programs (and their compile times) large. Grouping lets
+    `update` evaluate each function once, vectorised over only its own calls.
+
+    Parameters
+    ----------
+    function_input_indices:
+        Array `(K, W)`: parameter indices for each of the K function calls.
+    function_indices:
+        Length-K sequence: index into `FUNCTIONS` for each call.
+    output_indices:
+        Array `(2, M)`: (call row, output column) of each value written to the matrix.
+
+    Returns
+    -------
+    grouped_inputs:
+        Tuple with one `(K_f, W)` index array per entry of `FUNCTIONS` (empty if unused).
+    grouped_rows:
+        Tuple with the original call numbers of each group (bookkeeping/checks only).
+    output_indices:
+        Copy of `output_indices` with call rows renumbered to the grouped order
+        (groups concatenated in `FUNCTIONS` order).
+    """
+    function_input_indices = np.asarray(function_input_indices, dtype=np.int64)
+    function_indices = np.asarray(function_indices, dtype=np.int64).reshape(-1)
+    output_indices = np.asarray(output_indices).astype(np.int64)
+    assert len(function_indices) == len(function_input_indices), "one function per call row expected"
+    assert output_indices[0].max(initial=0) < len(function_indices), "output row outside the function calls"
+
+    rows_per_function = [np.flatnonzero(function_indices == f) for f in range(len(FUNCTIONS))]
+    new_position = np.empty(len(function_indices), dtype=np.int64)
+    new_position[np.concatenate(rows_per_function)] = np.arange(len(function_indices))
+    remapped = output_indices.copy()
+    remapped[0] = new_position[output_indices[0]]
+
+    width = function_input_indices.shape[1]
+    grouped_inputs = tuple(_device_array(function_input_indices[rows].reshape(-1, width), dtype=np.int64) for rows in rows_per_function)
+    grouped_rows = tuple(_device_array(rows, dtype=np.int64) for rows in rows_per_function)
+    return grouped_inputs, grouped_rows, remapped
+
+
+# ---------------------------------------------------------------------
+# Signal and noise systems as lists of non-zero values (Idea B)
+# ---------------------------------------------------------------------
+# The signal matrix is ~99.7 % zeros. Working on a dense (frequencies, N, N + 1) stack
+# makes the forward pass move mostly zeros through memory and makes the AD tape keep
+# several dense copies. Instead, `simulate` keeps one complex value per position that
+# can ever be non-zero. The positions are derived here from the starting matrix and
+# the update instructions of THIS setup, so nothing depends on a particular fixture.
+
+
+def _normalised_positions(indices, shape):
+    """Index pair (rows, cols) -> non-negative positions, like NumPy/JAX indexing (-1 = last)."""
+    rows = np.asarray(indices[0], dtype=np.int64).reshape(-1)
+    cols = np.asarray(indices[1], dtype=np.int64).reshape(-1)
+    assert np.all((rows >= -shape[0]) & (rows < shape[0])), "row index outside the matrix"
+    assert np.all((cols >= -shape[1]) & (cols < shape[1])), "column index outside the matrix"
+    return rows % shape[0], cols % shape[1]
+
+
+def _value_layout(matrix, *index_pairs, with_diagonal=False):
+    """
+    Sorted (row, col) of every position that is non-zero in `matrix` or written by any
+    of `index_pairs`, plus a function mapping (rows, cols) to slots in that list.
+    """
+    matrix = np.asarray(matrix)
+    nonzero_rows, nonzero_cols = np.nonzero(matrix)
+    rows = [nonzero_rows]
+    cols = [nonzero_cols]
+    if with_diagonal:
+        rows.append(np.arange(min(matrix.shape)))
+        cols.append(np.arange(min(matrix.shape)))
+    for pair in index_pairs:
+        pair_rows, pair_cols = _normalised_positions(pair, matrix.shape)
+        rows.append(pair_rows)
+        cols.append(pair_cols)
+    width = matrix.shape[1]
+    keys = np.unique(np.concatenate(rows) * width + np.concatenate(cols))
+    layout_rows, layout_cols = np.divmod(keys, width)
+
+    def slots(pair):
+        pair_rows, pair_cols = _normalised_positions(pair, matrix.shape)
+        return np.searchsorted(keys, pair_rows * width + pair_cols)
+
+    return layout_rows, layout_cols, slots
+
+
+def to_value_systems(simulation_arrays: dict, carrier_size: int) -> dict:
+    """
+    Replace the dense signal and noise matrices of `run_build_step`'s output by their
+    non-zero values (same argument names, so `simulate`'s signature is unchanged).
+
+    signal_matrix  -> (base_values, conjugate, system_slots, system_rows, system_columns,
+                       rhs_slots, rhs_rows)
+        base_values      (nnz,)  starting value at every possible non-zero position of the
+                                 augmented matrix (N, N + 1); column N is the right-hand side
+        conjugate        (nnz,)  True where the lower-sideband conjugation applies
+        system_slots     slots with column < N, and their (row, column) in the N x N system
+        rhs_slots        slots in the right-hand-side column, and their rows
+    signal_matrix_indices           -> (slots,) where each update output is written
+    signal_carrier_placing_indices  -> (slots,) of the entries scaled by the carrier
+    noise_matrix   -> (base_values, rows, columns)
+    noise_system_matrix_indices     -> (slots,)
+    """
+    arrays = dict(simulation_arrays)
+
+    signal_matrix = np.asarray(arrays["signal_matrix"])
+    system_size = signal_matrix.shape[0]
+    rows, cols, slots = _value_layout(
+        signal_matrix,
+        np.asarray(arrays["signal_matrix_indices"]),
+        np.asarray(arrays["signal_carrier_placing_indices"]),
+        with_diagonal=True,
+    )
+    # Same rule as the dense conjugation in simulate(): lower-sideband rows from column n on,
+    # and the signal rows over the upper-sideband columns (column N, the RHS, counts as >= n).
+    lower = (rows >= carrier_size) & (rows < 2 * carrier_size)
+    conjugate = (lower & (cols >= carrier_size)) | ((rows >= 2 * carrier_size) & (cols < carrier_size))
+    in_system = cols < system_size
+    arrays["signal_matrix"] = (
+        _device_array(signal_matrix[rows, cols], dtype=np.complex128),
+        _device_array(conjugate, dtype=bool),
+        _device_array(np.flatnonzero(in_system), dtype=np.int64),
+        _device_array(rows[in_system], dtype=np.int64),
+        _device_array(cols[in_system], dtype=np.int64),
+        _device_array(np.flatnonzero(~in_system), dtype=np.int64),
+        _device_array(rows[~in_system], dtype=np.int64),
+    )
+    arrays["signal_matrix_indices"] = _device_array(slots(np.asarray(arrays["signal_matrix_indices"])), dtype=np.int64)
+    arrays["signal_carrier_placing_indices"] = _device_array(
+        slots(np.asarray(arrays["signal_carrier_placing_indices"])), dtype=np.int64
+    )
+
+    noise_matrix = np.asarray(arrays["noise_matrix"])
+    noise_rows, noise_cols, noise_slots = _value_layout(noise_matrix, np.asarray(arrays["noise_system_matrix_indices"]))
+    arrays["noise_matrix"] = (
+        _device_array(noise_matrix[noise_rows, noise_cols], dtype=np.complex128),
+        _device_array(noise_rows, dtype=np.int64),
+        _device_array(noise_cols, dtype=np.int64),
+    )
+    arrays["noise_system_matrix_indices"] = _device_array(
+        noise_slots(np.asarray(arrays["noise_system_matrix_indices"])), dtype=np.int64
+    )
+    return arrays
+
+
+def _reshape_to_row(values):
+    """`values.reshape(1, -1)` on the host when that cannot change the result's JAX type."""
+    if isinstance(values, jax.Array) and not values.weak_type:
+        return _device_array(np.asarray(values).reshape(1, -1))
+    return values.reshape(1, -1)
+
+
+# ---------------------------------------------------------------------
+# NumPy twins of component formulas used for constant build-time entries
+# ---------------------------------------------------------------------
+# `build` only needs plain numbers here. Calling the JAX versions eagerly makes JAX
+# compile one tiny XLA program per primitive (~60 compiles, ~0.9 s on first build).
+# These mirror `components.space`, `components.mirror_matrix` and
+# `components.beamsplitter_matrix` operation by operation; the jitted simulation
+# still uses the JAX originals.
+
+
+def _space_np(frequency, length, refractive_index):
+    """NumPy version of `components.space(...)[0]`."""
+    frequency, length, refractive_index = np.array([frequency, length, refractive_index], dtype=np.float64)
+    return -np.exp(-1j * 2 * np.pi * frequency * length * refractive_index / C_LIGHT)
+
+
+def _surface_coefficients_np(loss, reflectivity, tuning, frequency, refractive_index_left, refractive_index_right, alpha=0.0):
+    """NumPy version of components.reflectivity_left / transmissivity / reflectivity_right."""
+
+    def phase_shift(refractive_index):
+        return 2 * np.radians(tuning) * refractive_index * (1 + frequency / F0)
+
+    def incidence_angle_right(index_in, index_out):
+        # Like the JAX original, total internal reflection gives NaN silently.
+        with np.errstate(invalid="ignore"):
+            return np.cos(np.arcsin(index_in / index_out * np.sin(np.radians(alpha))))
+
+    incidence_angle_left = np.cos(np.radians(alpha))
+    absolute_reflectivity = (1 - loss) * reflectivity
+    absolute_transmissivity = (1 - loss) * (1 - reflectivity)
+
+    reflectivity_left = -np.sqrt(absolute_reflectivity) * np.exp(
+        1j * phase_shift(refractive_index_left) * incidence_angle_left
+    )
+    reflectivity_right = -np.sqrt(absolute_reflectivity) * np.exp(
+        -1j
+        * phase_shift(refractive_index_right)
+        * incidence_angle_right(refractive_index_right, refractive_index_left)
+    )
+    left_term = phase_shift(refractive_index_left) * incidence_angle_left
+    right_term = phase_shift(refractive_index_right) * incidence_angle_right(refractive_index_left, refractive_index_right)
+    transmissivity = -np.sqrt(absolute_transmissivity) * np.exp(1j * (np.pi / 2 + 0.5 * (left_term - right_term)))
+    return reflectivity_left, transmissivity, reflectivity_right
+
+
+def _mirror_matrix_np(loss, reflectivity, tuning, frequency, refractive_index_left, refractive_index_right):
+    """NumPy version of `components.mirror_matrix` (same 4x4 layout)."""
+    r_left, t, r_right = _surface_coefficients_np(
+        loss, reflectivity, tuning, frequency, refractive_index_left, refractive_index_right
+    )
+    return np.array(
+        [
+            [1, 0, 0, 0],
+            [r_left, 1, t, 0],
+            [0, 0, 1, 0],
+            [t, 0, r_right, 1],
+        ]
+    )
+
+
+def _beamsplitter_matrix_np(loss, reflectivity, tuning, frequency, refractive_index_left, refractive_index_right, alpha):
+    """NumPy version of `components.beamsplitter_matrix` (same 8x8 layout)."""
+    r_left, t, r_right = _surface_coefficients_np(
+        loss, reflectivity, tuning, frequency, refractive_index_left, refractive_index_right, alpha
+    )
+    return np.array(
+        [
+            [1, 0, 0, 0, 0, 0, 0, 0],
+            [0, 1, r_left, 0, t, 0, 0, 0],
+            [0, 0, 1, 0, 0, 0, 0, 0],
+            [r_left, 0, 0, 1, 0, 0, t, 0],
+            [0, 0, 0, 0, 1, 0, 0, 0],
+            [t, 0, 0, 0, 0, 1, r_right, 0],
+            [0, 0, 0, 0, 0, 0, 1, 0],
+            [0, 0, t, 0, r_right, 0, 0, 1],
+        ]
+    )
 
 
 def set_instructions(
@@ -878,7 +1129,7 @@ def build(setup: Setup):
                 refractive_index_left_position = surfaces_to_refractive_index_parameter_position[node].get("left", 1)
                 refractive_index_right_position = surfaces_to_refractive_index_parameter_position[node].get("right", 1)
 
-                matrix = mirror_matrix(
+                matrix = _mirror_matrix_np(
                     data["properties"]["loss"],
                     data["properties"]["reflectivity"],
                     data["properties"]["tuning"],
@@ -925,7 +1176,7 @@ def build(setup: Setup):
                 refractive_index_left_position = surfaces_to_refractive_index_parameter_position[node].get("left", 1)
                 refractive_index_right_position = surfaces_to_refractive_index_parameter_position[node].get("right", 1)
 
-                matrix = beamsplitter_matrix(
+                matrix = _beamsplitter_matrix_np(
                     data["properties"]["loss"],
                     data["properties"]["reflectivity"],
                     data["properties"]["tuning"],
@@ -1285,7 +1536,7 @@ def build(setup: Setup):
             target_output_index = target_index
 
         # Initialize the carrier matrix with the space propagation entry.
-        space_entry = space(jnp.array([F, data["properties"]["length"], data["properties"]["refractive_index"]]))[0]
+        space_entry = _space_np(F, data["properties"]["length"], data["properties"]["refractive_index"])
         carrier_matrix[source_input_index, target_output_index] = space_entry
         carrier_matrix[target_input_index, source_output_index] = space_entry
 
@@ -1421,22 +1672,22 @@ def build(setup: Setup):
     return (
         (carrier_instructions, signal_instructions, noise_instructions, signal_components, parameter_names),
         (
-            jnp.array([parameters], dtype=complex),
-            jnp.array(carrier_matrix),
-            jnp.array(signal_matrix),
-            jnp.array(noise_matrix, dtype=complex),
-            jnp.array(noise_selection_vectors, dtype=complex),
-            jnp.array(qhd_parameter_indices, dtype=int),
-            jnp.array(qhd_placing_indices, dtype=int),
-            jnp.array(linked_indices, dtype=int),
-            jnp.array(linking_function_indices, dtype=int),
-            jnp.array(indices_to_link, dtype=int),
+            _device_array([parameters], dtype=complex),
+            _device_array(carrier_matrix),
+            _device_array(signal_matrix),
+            _device_array(noise_matrix, dtype=complex),
+            _device_array(noise_selection_vectors, dtype=complex),
+            _device_array(qhd_parameter_indices, dtype=int),
+            _device_array(qhd_placing_indices, dtype=int),
+            _device_array(linked_indices, dtype=int),
+            _device_array(linking_function_indices, dtype=int),
+            _device_array(indices_to_link, dtype=int),
         ),
         (
-            jnp.array(detector_indices, dtype=int),
-            jnp.array(mirror_indices, dtype=int),
-            jnp.array(beamsplitter_indices, dtype=int),
-            jnp.array(isolator_indices, dtype=int),
+            _device_array(detector_indices, dtype=int),
+            _device_array(mirror_indices, dtype=int),
+            _device_array(beamsplitter_indices, dtype=int),
+            _device_array(isolator_indices, dtype=int),
             port_to_index,
         ),
     )
@@ -1633,16 +1884,17 @@ def pairs_to_arrays(
         """
         if len(arrays["function_input_indices"]) == 0:
             # Dummy update that leaves matrices unchanged.
-            return (
-                jnp.array([[0, 0, 0]]),
-                jnp.array([FUNCTIONS.index(dummy_function)]),
-                jnp.array([[0], [0]]),
-                jnp.array([[0], [0]]),
+            grouped_inputs, grouped_rows, output_indices = _group_by_function(
+                np.array([[0, 0, 0]]), [FUNCTIONS.index(dummy_function)], np.array([[0], [0]])
             )
+            return (grouped_inputs, grouped_rows, _device_array(output_indices, dtype=int), _device_array([[0], [0]]))
 
         function_input_indices = np.vstack(arrays["function_input_indices"])
         output_indices = np.stack((np.concatenate(arrays["output_row_indices"]), np.concatenate(arrays["output_column_indices"])))
         system_matrix_indices = np.stack((np.concatenate(arrays["system_matrix_row_indices"]), np.concatenate(arrays["system_matrix_column_indices"])))
+        grouped_inputs, grouped_rows, output_indices = _group_by_function(
+            function_input_indices, arrays["function_indices"], output_indices
+        )
 
         if signal:
             # Dummy carrier coupling values if none are required.
@@ -1656,27 +1908,27 @@ def pairs_to_arrays(
                 )
 
             return (
-                jnp.array(function_input_indices, dtype=int),
-                jnp.array(arrays["function_indices"], dtype=int),
-                jnp.array(output_indices, dtype=int),
-                jnp.array(system_matrix_indices, dtype=int),
-                jnp.array(carrier_solution_indices, dtype=int),
-                jnp.array(carrier_solution_placing_indices, dtype=int),
+                grouped_inputs,
+                grouped_rows,
+                _device_array(output_indices, dtype=int),
+                _device_array(system_matrix_indices, dtype=int),
+                _device_array(carrier_solution_indices, dtype=int),
+                _device_array(carrier_solution_placing_indices, dtype=int),
             )
 
         return (
-            jnp.array(function_input_indices, dtype=int),
-            jnp.array(arrays["function_indices"], dtype=int),
-            jnp.array(output_indices, dtype=int),
-            jnp.array(system_matrix_indices, dtype=int),
+            grouped_inputs,
+            grouped_rows,
+            _device_array(output_indices, dtype=int),
+            _device_array(system_matrix_indices, dtype=int),
         )
 
     return (
         (
-            jnp.array(optimized_parameter_indices, dtype=int),
-            jnp.array(optimization_value_indices, dtype=int),
-            jnp.array(carrier_changing_parameter_indices, dtype=int),
-            jnp.array(signal_changing_parameter_indices, dtype=int),
+            _device_array(optimized_parameter_indices, dtype=int),
+            _device_array(optimization_value_indices, dtype=int),
+            _device_array(carrier_changing_parameter_indices, dtype=int),
+            _device_array(signal_changing_parameter_indices, dtype=int),
         ),
         combine_arrays(carrier_arrays),
         combine_arrays(signal_arrays, signal=True),
@@ -1731,24 +1983,36 @@ def prepare_arrays(
     optimized_parameters = None
 
     # Ensure at least one optimized parameter index exists, using a dummy identity update if needed.
+    # Index the parameter row on the host: eager JAX indexing would compile XLA programs.
+    host_parameters = np.asarray(parameters)
+
+    # simulate() evaluates the component laws on the REAL part of the parameters (host_components).
+    # That is exact because every physical parameter is real; enforce it here.
+    # (Values computed at run time by user-defined linking functions must be real as well.)
+    if np.any(np.imag(host_parameters) != 0):
+        raise ValueError("Setup parameters must be real-valued (found a non-zero imaginary part).")
+    if changing_values is not None and np.any(np.imag(np.asarray(changing_values)) != 0):
+        raise ValueError("Changing (sweep) values must be real-valued (found a non-zero imaginary part).")
+
     if len(optimized_parameter_indices) == 0:
-        optimized_parameter_indices = jnp.array([0])
-        optimized_parameters = jnp.array(parameters[0][optimized_parameter_indices])
-        optimized_value_indices = jnp.array([0])
+        optimized_parameter_indices = _device_array([0])
+        optimized_parameters = _device_array(host_parameters[0][[0]])
+        optimized_value_indices = _device_array([0])
 
     # Normalize changing_values to shape (V, R) if provided.
     if changing_values is not None:
         if len(changing_values.shape) == 1:
-            changing_values = changing_values.reshape(1, -1)
-        signal_changing_values = changing_values.copy()
+            changing_values = _reshape_to_row(changing_values)
+        # JAX arrays are immutable, so only host (NumPy) inputs need a defensive copy.
+        signal_changing_values = changing_values if isinstance(changing_values, jax.Array) else changing_values.copy()
 
     if len(carrier_changing_parameter_indices) != 0 and len(signal_changing_parameter_indices) != 0:
         raise ValueError("This combination of changing component-parameter pairs is not supported yet.")
 
     # Carrier changing defaults.
     if len(carrier_changing_parameter_indices) == 0:
-        carrier_changing_parameter_indices = jnp.array([0])
-        carrier_changing_values = jnp.array([parameters[0][carrier_changing_parameter_indices]])
+        carrier_changing_parameter_indices = _device_array([0])
+        carrier_changing_values = _device_array([host_parameters[0][[0]]])
     else:
         carrier_changing_values = changing_values
         if carrier_changing_values.shape[0] != len(carrier_changing_parameter_indices):
@@ -1763,8 +2027,8 @@ def prepare_arrays(
 
     # Signal changing defaults.
     if len(signal_changing_parameter_indices) == 0:
-        signal_changing_parameter_indices = jnp.array([0])
-        signal_changing_values = jnp.array([parameters[0][signal_changing_parameter_indices]])
+        signal_changing_parameter_indices = _device_array([0])
+        signal_changing_values = _device_array([host_parameters[0][[0]]])
 
     return (
         optimized_parameters,
