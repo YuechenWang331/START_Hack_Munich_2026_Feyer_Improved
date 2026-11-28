@@ -169,6 +169,76 @@ def _group_by_function(function_input_indices, function_indices, output_indices)
 # the update instructions of THIS setup, so nothing depends on a particular fixture.
 
 
+class _SidebandStart:
+    """
+    Starting signal matrix without the dense (N, N + 1) array: the identity, with the carrier
+    block copied into the upper- and lower-sideband blocks (the same entries the dense build
+    wrote). Only its non-zero positions are stored; `np.asarray` gives the dense matrix.
+    """
+
+    def __init__(self, carrier_matrix, carrier_size, signal_size):
+        n = carrier_size
+        size = 2 * n + signal_size
+        self.shape = (size, size + 1)
+        self.dtype = np.dtype(complex)
+        block = np.asarray(carrier_matrix)[:, :n]
+        block_rows, block_cols = np.nonzero(block)
+        block_values = block[block_rows, block_cols]
+        diagonal = np.arange(size)
+        width = self.shape[1]
+        # Identity first, then the carrier blocks overwrite it (as the dense assignments did).
+        keys = np.concatenate((diagonal * width + diagonal, block_rows * width + block_cols,
+                               (block_rows + n) * width + block_cols + n))
+        values = np.concatenate((np.ones(size, dtype=complex), block_values, block_values))
+        order = np.argsort(keys, kind="stable")
+        keys, values = keys[order], values[order]
+        last = np.ones(keys.size, dtype=bool)
+        last[:-1] = keys[1:] != keys[:-1]
+        keys, values = keys[last], values[last]
+        # A carrier diagonal entry of exactly 0 replaces the identity's 1 and leaves a zero.
+        # Diagonal positions whose block value is exactly 0 are zero in the dense matrix too.
+        keep = values != 0
+        self._keys, self._values = keys[keep], values[keep]
+
+    def nonzero_positions(self):
+        return np.divmod(self._keys, self.shape[1])
+
+    def values_at(self, rows, cols):
+        keys = np.asarray(rows) * self.shape[1] + np.asarray(cols)
+        found = np.minimum(np.searchsorted(self._keys, keys), max(self._keys.size - 1, 0))
+        hit = self._keys[found] == keys if self._keys.size else np.zeros(keys.shape, dtype=bool)
+        return np.where(hit, self._values[found] if self._keys.size else 0, 0).astype(complex)
+
+    def __array__(self, dtype=None, copy=None):
+        dense = np.zeros(self.shape, dtype=complex)
+        rows, cols = self.nonzero_positions()
+        dense[rows, cols] = self._values
+        return dense if dtype is None else dense.astype(dtype)
+
+
+class _ZeroStart:
+    """An all-zero starting matrix of the given shape (the noise matrix), stored as nothing."""
+
+    def __init__(self, shape):
+        self.shape = tuple(shape)
+        self.dtype = np.dtype(complex)
+
+    def nonzero_positions(self):
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+
+    def values_at(self, rows, cols):
+        return np.zeros(np.asarray(rows).shape, dtype=complex)
+
+    def __array__(self, dtype=None, copy=None):
+        return np.zeros(self.shape, dtype=complex if dtype is None else dtype)
+
+
+def _values_at(matrix, rows, cols):
+    if hasattr(matrix, "values_at"):
+        return matrix.values_at(rows, cols)
+    return np.asarray(matrix)[rows, cols]
+
+
 def _normalised_positions(indices, shape):
     """Index pair (rows, cols) -> non-negative positions, like NumPy/JAX indexing (-1 = last)."""
     rows = np.asarray(indices[0], dtype=np.int64).reshape(-1)
@@ -183,8 +253,13 @@ def _value_layout(matrix, *index_pairs, with_diagonal=False):
     Sorted (row, col) of every position that is non-zero in `matrix` or written by any
     of `index_pairs`, plus a function mapping (rows, cols) to slots in that list.
     """
-    matrix = np.asarray(matrix)
-    if matrix.dtype == np.complex128 and matrix.flags.c_contiguous:
+    if hasattr(matrix, "nonzero_positions"):
+        nonzero_rows, nonzero_cols = matrix.nonzero_positions()
+    else:
+        matrix = np.asarray(matrix)
+    if hasattr(matrix, "nonzero_positions"):
+        pass
+    elif matrix.dtype == np.complex128 and matrix.flags.c_contiguous:
         # Faster than np.nonzero on complex data: test the raw bits of both halves. (A -0.0
         # would count as a stored position, which only adds an explicit zero to the pattern.)
         bits = matrix.view(np.uint64).reshape(-1, 2)
@@ -230,7 +305,9 @@ def to_value_systems(simulation_arrays: dict, carrier_size: int) -> dict:
     """
     arrays = dict(simulation_arrays)
 
-    signal_matrix = np.asarray(arrays["signal_matrix"])
+    signal_matrix = arrays["signal_matrix"]
+    if not hasattr(signal_matrix, "values_at"):
+        signal_matrix = np.asarray(signal_matrix)
     system_size = signal_matrix.shape[0]
     rows, cols, slots = _value_layout(
         signal_matrix,
@@ -244,7 +321,7 @@ def to_value_systems(simulation_arrays: dict, carrier_size: int) -> dict:
     conjugate = (lower & (cols >= carrier_size)) | ((rows >= 2 * carrier_size) & (cols < carrier_size))
     in_system = cols < system_size
     arrays["signal_matrix"] = (
-        _device_array(signal_matrix[rows, cols], dtype=np.complex128),
+        _device_array(_values_at(signal_matrix, rows, cols), dtype=np.complex128),
         _device_array(conjugate, dtype=bool),
         _device_array(np.flatnonzero(in_system), dtype=np.int64),
         _device_array(rows[in_system], dtype=np.int64),
@@ -257,10 +334,12 @@ def to_value_systems(simulation_arrays: dict, carrier_size: int) -> dict:
         slots(np.asarray(arrays["signal_carrier_placing_indices"])), dtype=np.int64
     )
 
-    noise_matrix = np.asarray(arrays["noise_matrix"])
+    noise_matrix = arrays["noise_matrix"]
+    if not hasattr(noise_matrix, "values_at"):
+        noise_matrix = np.asarray(noise_matrix)
     noise_rows, noise_cols, noise_slots = _value_layout(noise_matrix, np.asarray(arrays["noise_system_matrix_indices"]))
     arrays["noise_matrix"] = (
-        _device_array(noise_matrix[noise_rows, noise_cols], dtype=np.complex128),
+        _device_array(_values_at(noise_matrix, noise_rows, noise_cols), dtype=np.complex128),
         _device_array(noise_rows, dtype=np.int64),
         _device_array(noise_cols, dtype=np.int64),
     )
@@ -921,11 +1000,13 @@ def build(setup: Setup):
         signal_size = 1
 
     # Signal matrix includes two carrier-sized blocks plus appended signal block, plus a right-hand-side column.
-    signal_matrix = np.zeros((system_size * 2 + signal_size, system_size * 2 + signal_size + 1), dtype=complex)
-    signal_matrix[:, : system_size * 2 + signal_size] = np.eye(system_size * 2 + signal_size, dtype=complex)
+    # It is assembled at the end of the build from the carrier matrix (_SidebandStart), without
+    # a dense array; nothing else writes into it.
+    signal_dimension = system_size * 2 + signal_size
 
-    # Noise matrix has the same shape as the signal matrix without the right-hand side.
-    noise_matrix = np.zeros(signal_matrix[:, :-1].shape)
+    # Noise matrix has the same shape as the signal matrix without the right-hand side; it
+    # starts at zero and only update instructions write into it.
+    noise_matrix = _ZeroStart((signal_dimension, signal_dimension))
     noise_detectors = {}
 
     # Selection vectors map fields to detector readouts for quantum noise calculations.
@@ -1635,8 +1716,7 @@ def build(setup: Setup):
             )
 
     # Insert carrier matrix into both sideband blocks of the signal matrix.
-    signal_matrix[:system_size, :system_size] = carrier_matrix[:, :system_size]
-    signal_matrix[system_size:-signal_size, system_size:-signal_size - 1] = carrier_matrix[:, :system_size]
+    signal_matrix = _SidebandStart(carrier_matrix, system_size, signal_size)
 
     # -----------------------------------------------------------------
     # Mark unused ports and inject vacuum noise at those ports.
@@ -1688,8 +1768,8 @@ def build(setup: Setup):
         (
             _device_array([parameters], dtype=complex),
             _device_array(carrier_matrix),
-            _device_array(signal_matrix),
-            _device_array(noise_matrix, dtype=complex),
+            signal_matrix,
+            noise_matrix,
             _device_array(noise_selection_vectors, dtype=complex),
             _device_array(qhd_parameter_indices, dtype=int),
             _device_array(qhd_placing_indices, dtype=int),
