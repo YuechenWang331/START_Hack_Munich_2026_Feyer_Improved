@@ -32,15 +32,19 @@ The top submissions had essentially **zero compilation**. Takeaways:
 
 ## Status (work in progress)
 
-Two ways to run the same workload:
+Official, unchanged `benchmark.py` (Apple M4, second run of a fresh process, no `--cpus` on macOS):
 
-| Harness | What it imports | Checks |
-|---|---|---|
-| `benchmark.py` (official, unchanged) | JAX; `simulate` is a `custom_vjp` around one host callback | official |
-| `benchmark_fast.py` | NumPy only, no JAX, no compilation | same as official: reference tolerance, finiteness, non-zero gradient, two-step central differences |
+| Phase (public grid) | Previous submission | Now |
+|---|---:|---:|
+| Imports (mostly `import jax`) | — | ~0.35 s |
+| Build (incl. the benchmark's own `jnp.asarray` calls) | — | 0.10 s |
+| Trace/lower + compile, all three stages | — | 0.09 s |
+| Forward | — | 0.021 s |
+| Gradient | — | 0.029 s |
+| **Complete first-run total** | 1.31 s (same machine, earlier JAX version) | **0.60 s** |
 
-Both pass on the public grid (193 variables, max log error 5.37e-6 ≤ 1e-5) and on aLIGO
-(29 variables, 3.8e-11 ≤ 1e-6).
+aLIGO: 0.51 s first run, 6 ms warm. Both setups print `PASS`. The NumPy-only harness
+`benchmark_fast.py` (same workload and checks, no JAX) takes ~0.19 s on the same machine.
 
 What makes it fast:
 
@@ -51,6 +55,12 @@ What makes it fast:
 - **`differometor/static_lu.py`**: one symbolic analysis per build (pure-Python minimum degree, fill
   pattern, elimination program), numeric LU vectorised over all frequencies in slot-major storage,
   level-scheduled triangular solves (~55–60 levels instead of 751 rows). No SciPy import.
+- **`differometor/_lu_kernel.c`** (optional, built by `pip install -e .`): the LU and the four
+  triangular solves in C, one pivot sequence for all frequencies, frequency loop innermost.
+- **`differometor/detectors.py`**: the readout detectors are single host callbacks with
+  hand-written VJPs, so the sensitivity and gradient programs stay tiny.
+- **`differometor/__init__.py`** lowers XLA's backend optimisation level for these tiny programs
+  (opt out with `DIFFEROMETOR_KEEP_XLA_FLAGS=1`).
 - **`differometor/plan.py`**: builds the plan with NumPy only; JAX is imported lazily everywhere,
   so `benchmark_fast.py` never loads it.
 
