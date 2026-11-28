@@ -635,7 +635,6 @@ def _forward_fast(plan, optimized, keep):
         factors = lu.factor_buffer(factor_buffer)
     else:
         factors = lu.factor_entries(system_values)
-    solution = lu.solve_nf(factors, rhs, "N")       # (N, F)
     weights = lu.solve_nf(factors, c_mat, "H")      # (N, F)
 
     # Quantum noise: w^H Q w.
@@ -646,6 +645,15 @@ def _forward_fast(plan, optimized, keep):
     qw = plan.noise_sum_rows(noise_values * weights[plan.noise_columns], axis=0)  # (N, F)
     power = np.sum(np.real(np.conj(weights) * qw), axis=0)  # (F,)
     noise = np.sqrt(power * _NOISE_SCALE)
+    noise_solution = None
+    if keep and plan.gather is not None:
+        # The reverse pass needs S^-1 (Q w + Q^H w) (times d power / d noise, a real scale per
+        # frequency). Its right-hand side is known now, so it shares one pass over the factors
+        # with the signal solve.
+        qhw = plan.noise_sum_columns(np.conj(noise_values) * weights[plan.noise_rows], axis=0)
+        solution, noise_solution = lu.solve_nf_many(factors, [rhs, qw + qhw], "N")
+    else:
+        solution = lu.solve_nf(factors, rhs, "N")       # (N, F)
 
     carrier_out = carrier[:, None]
     if not keep:
@@ -657,6 +665,7 @@ def _forward_fast(plan, optimized, keep):
         carrier_matrix=carrier_matrix, values0=values0, scaled_sources=scaled_sources, selection=selection, c_vec=c_vec,
         solution=solution, weights=weights, factors=factors, system_values=system_values,
         noise_values=noise_values, qw=qw, noise=noise, opt_count=optimized.size,
+        noise_solution=noise_solution,
         carrier_tape=carrier_tape, signal_tape=signal_tape, noise_tape=noise_tape)
     while len(_pending) > _MAX_PENDING:
         _pending.pop(next(iter(_pending)))
@@ -675,8 +684,9 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
         power_bar = np.where(noise > 0, noise_bar * _NOISE_SCALE / (2 * noise), 0.0)  # (F,)
     nr, nc = plan.noise_rows, plan.noise_columns
     noise_values_bar = power_bar * np.conj(weights[nr]) * weights[nc]  # (En, F)
-    qt_conj_w = plan.noise_sum_columns(s["noise_values"] * np.conj(weights[nr]), axis=0)
-    weights_bar = power_bar * (np.conj(s["qw"]) + qt_conj_w)  # (N, F)
+    if s.get("noise_solution") is None:
+        qt_conj_w = plan.noise_sum_columns(s["noise_values"] * np.conj(weights[nr]), axis=0)
+        weights_bar = power_bar * (np.conj(s["qw"]) + qt_conj_w)  # (N, F)
 
     # Signal adjoints, reusing the forward factors (and the weights when possible).
     solution_bar = np.asarray(signal_bar_t, dtype=np.complex128)  # (N, F)
@@ -694,7 +704,10 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
     if lam is None:
         shortcut_alpha = None
         lam = lu.solve_nf(factors, solution_bar, "T")
-    q = lu.solve_nf(factors, np.conj(weights_bar), "N")
+    if s.get("noise_solution") is not None:
+        q = s["noise_solution"] * power_bar  # S^-1 conj(weights_bar), solved in the forward pass
+    else:
+        q = lu.solve_nf(factors, np.conj(weights_bar), "N")
     r, c = plan.system_rows, plan.system_columns
     gather = plan.gather
     carrier_bar = np.asarray(carrier_bar_t, dtype=np.complex128).reshape(-1).copy()  # (CN,)

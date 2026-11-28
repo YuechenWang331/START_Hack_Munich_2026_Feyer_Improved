@@ -634,7 +634,74 @@ v0: PyBuffer_Release(&b_out);
     Py_RETURN_NONE;
 }
 
+/* ------------------------------------------------------------------------------------------
+ * trisolve_multi(x, F, K, data, order, ptr, cols, slots, use_diag, use_conj)
+ *   Like trisolve, for K right-hand sides per frequency: x has rows of K*F values (block k holds
+ *   right-hand side k for every frequency). Each coefficient is loaded once for all K.
+ * ------------------------------------------------------------------------------------------ */
+static PyObject *trisolve_multi(PyObject *self, PyObject *args) {
+    PyObject *o_x, *o_data, *o_order, *o_ptr, *o_cols, *o_slots;
+    Py_ssize_t F, K;
+    int use_diag, use_conj;
+    if (!PyArg_ParseTuple(args, "OnnOOOOOpp", &o_x, &F, &K, &o_data, &o_order, &o_ptr, &o_cols, &o_slots,
+                          &use_diag, &use_conj)) return NULL;
+    Py_buffer b_x, b_data, b_order, b_ptr, b_cols, b_slots;
+    if (get_buffer(o_x, &b_x, 1, 16, "x")) return NULL;
+    if (get_buffer(o_data, &b_data, 0, 16, "data")) goto m0;
+    if (get_buffer(o_order, &b_order, 0, 8, "order")) goto m1;
+    if (get_buffer(o_ptr, &b_ptr, 0, 8, "ptr")) goto m2;
+    if (get_buffer(o_cols, &b_cols, 0, 8, "cols")) goto m3;
+    if (get_buffer(o_slots, &b_slots, 0, 8, "slots")) goto m4;
+    {
+        double *x = (double *)b_x.buf;
+        const double *data = (const double *)b_data.buf;
+        const int64_t *order = b_order.buf, *ptr = b_ptr.buf, *cols = b_cols.buf, *slots = b_slots.buf;
+        Py_ssize_t n = b_order.len / 8, W = K * F;
+        double sign = use_conj ? -1.0 : 1.0;
+        Py_BEGIN_ALLOW_THREADS
+        for (Py_ssize_t i = 0; i < n; i++) {
+            int64_t r = order[i];
+            double *xr = x + 2 * r * W;
+            for (int64_t j = ptr[r]; j < ptr[r + 1]; j++) {
+                const double *c = data + 2 * slots[j] * F;
+                const double *xc = x + 2 * cols[j] * W;
+                for (Py_ssize_t f = 0; f < F; f++) {
+                    double cr = c[2 * f], ci = sign * c[2 * f + 1];
+                    for (Py_ssize_t k = 0; k < K; k++) {
+                        Py_ssize_t o = 2 * (k * F + f);
+                        double vr = xc[o], vi = xc[o + 1];
+                        xr[o] -= cr * vr - ci * vi;
+                        xr[o + 1] -= cr * vi + ci * vr;
+                    }
+                }
+            }
+            if (use_diag) {
+                const double *d = data + 2 * r * F;
+                for (Py_ssize_t f = 0; f < F; f++) {
+                    double dr = d[2 * f], di = sign * d[2 * f + 1], s = 1.0 / (dr * dr + di * di);
+                    for (Py_ssize_t k = 0; k < K; k++) {
+                        Py_ssize_t o = 2 * (k * F + f);
+                        double vr = xr[o], vi = xr[o + 1];
+                        xr[o] = (vr * dr + vi * di) * s;
+                        xr[o + 1] = (vi * dr - vr * di) * s;
+                    }
+                }
+            }
+        }
+        Py_END_ALLOW_THREADS
+    }
+    PyBuffer_Release(&b_slots);
+m4: PyBuffer_Release(&b_cols);
+m3: PyBuffer_Release(&b_ptr);
+m2: PyBuffer_Release(&b_order);
+m1: PyBuffer_Release(&b_data);
+m0: PyBuffer_Release(&b_x);
+    if (PyErr_Occurred()) return NULL;
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
+    {"trisolve_multi", trisolve_multi, METH_VARARGS, "Triangular solve with several right-hand sides per frequency."},
     {"pair_products_sel", pair_products_sel, METH_VARARGS, "Signal-matrix cotangent for selected slots when lam = alpha conj(w)."},
     {"tape_add_strided", tape_add_strided, METH_VARARGS, "tape_add reading strided partial derivatives in place."},
     {"slot_forward", slot_forward, METH_VARARGS, "Matrix slot values from component outputs (gather, carrier scaling, conjugates)."},

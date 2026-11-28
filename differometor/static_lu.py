@@ -286,6 +286,24 @@ class StaticLU:
             return _kernel_solve_2d(self, data, b, trans)[self.new]
         return self.solve(data, rhs_nf.T, trans).T
 
+    def solve_nf_many(self, data, sides, trans="N"):
+        """
+        Solve op(A) x = b for several right-hand sides b (each (N, F), node-major) with one pass
+        over the factors. Returns the solutions in the same order.
+        """
+        multi = getattr(_kernel, "trisolve_multi", None) if _kernel is not None else None
+        if multi is None or len(sides) == 1:
+            return [self.solve_nf(data, b, trans) for b in sides]
+        F, K = sides[0].shape[1], len(sides)
+        b = np.empty((self.size, K * F), dtype=np.complex128)
+        for k, side in enumerate(sides):
+            b[:, k * F:(k + 1) * F] = side[self.old]
+        conj = trans == "H"
+        for name in (("L", "U") if trans == "N" else ("Ut", "Lt")):
+            order, ptr, cols, slots, diag = self.kernel_sched[name]
+            multi(b, F, K, data, order, ptr, cols, slots, diag, conj)
+        return [np.ascontiguousarray(b[self.new, k * F:(k + 1) * F]) for k in range(K)]
+
     def _solve_kernel(self, data, rhs, trans):
         if rhs.ndim == 2:
             b = np.ascontiguousarray(rhs.T[self.old], dtype=np.complex128)  # (N, F)
