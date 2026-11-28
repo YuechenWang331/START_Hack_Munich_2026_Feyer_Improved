@@ -21,11 +21,11 @@ PHASES = ("Initialize CPU backend", "Build optical setup and prepare inputs",
           "Gradient: trace / lower", "Gradient: compile", "Complete first-run total")
 
 VARIANTS = [
-    ("package default (O0 flags)", {}),
+    ("package default (O0, no fusion emitters)", {}),
     ("no extra XLA flags", {"DIFFEROMETOR_KEEP_XLA_FLAGS": "1"}),
-    ("O0 + thunk runtime off", {"XLA_FLAGS": "--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_use_thunk_runtime=false"}),
-    ("O0 + no parallel codegen split", {"XLA_FLAGS": "--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_parallel_codegen_split_count=1"}),
-    ("O0 + no fusion emitters", {"XLA_FLAGS": "--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_use_fusion_emitters=false"}),
+    ("default + thunk runtime off", {"XLA_FLAGS": "--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_use_fusion_emitters=false --xla_cpu_use_thunk_runtime=false"}),
+    ("default + codegen split 1", {"XLA_FLAGS": "--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_use_fusion_emitters=false --xla_cpu_parallel_codegen_split_count=1"}),
+    ("default + both", {"XLA_FLAGS": "--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_use_fusion_emitters=false --xla_cpu_use_thunk_runtime=false --xla_cpu_parallel_codegen_split_count=1"}),
 ]
 
 
