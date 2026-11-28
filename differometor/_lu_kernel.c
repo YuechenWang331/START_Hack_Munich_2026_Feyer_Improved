@@ -216,9 +216,9 @@ p0: PyBuffer_Release(&b_out);
 #include <string.h>
 #include <stdlib.h>
 
-static int popcount64(uint64_t x) { return __builtin_popcountll(x); }
+static inline __attribute__((always_inline)) int popcount64(uint64_t x) { return __builtin_popcountll(x); }
 
-static int64_t rank_below(const uint64_t *bits, int64_t pos) {
+static inline __attribute__((always_inline)) int64_t rank_below(const uint64_t *bits, int64_t pos) {
     /* number of set bits strictly below position pos */
     int64_t w = pos >> 6, count = 0;
     for (int64_t i = 0; i < w; i++) count += popcount64(bits[i]);
@@ -230,6 +230,16 @@ static PyObject *make_bytes(const int64_t *data, Py_ssize_t count) {
     return PyBytes_FromStringAndSize((const char *)data, count * (Py_ssize_t)sizeof(int64_t));
 }
 
+/* x86-64: also build a version with the popcnt instruction (every x86-64 server CPU since about
+ * 2008 has it); the loader picks it at start-up when the CPU supports it. Without the flag the
+ * compiler calls a slow library routine for every popcount. Other platforms are unaffected. */
+#if defined(__x86_64__) && defined(__GNUC__) && defined(__linux__)
+#define ANALYZE_CLONES __attribute__((target_clones("popcnt", "default")))
+#else
+#define ANALYZE_CLONES
+#endif
+
+ANALYZE_CLONES
 static PyObject *analyze(PyObject *self, PyObject *args) {
     PyObject *o_r, *o_c;
     Py_ssize_t n;
@@ -248,7 +258,7 @@ static PyObject *analyze(PyObject *self, PyObject *args) {
     char *done = calloc((size_t)n, 1);
     int64_t *input_slots = malloc((size_t)(nnz > 0 ? nnz : 1) * 8);
     int64_t *pivots = NULL, *l_ptr = NULL, *l_idx = NULL, *t_ptr = NULL, *t_idx = NULL, *t_l = NULL, *t_u = NULL;
-    int64_t *l_rows = NULL, *l_cols = NULL, *u_rows = NULL, *u_cols = NULL;
+    int64_t *l_rows = NULL, *l_cols = NULL, *u_rows = NULL, *u_cols = NULL, *preL = NULL, *preU = NULL;
     if (!adj || !U || !Lc || !nb || !deg || !newpos || !lptrk || !uptrk || !done || !input_slots) { PyErr_NoMemory(); goto cleanup; }
 
     /* 1. minimum degree on the symmetrised pattern */
@@ -258,9 +268,33 @@ static PyObject *analyze(PyObject *self, PyObject *args) {
         if (r != c) { adj[r * W + (c >> 6)] |= 1ULL << (c & 63); adj[c * W + (r >> 6)] |= 1ULL << (r & 63); }
     }
     for (Py_ssize_t i = 0; i < n; i++) { int64_t d = 0; for (Py_ssize_t w = 0; w < W; w++) d += popcount64(adj[i * W + w]); deg[i] = d; }
+    /* Pivot choice: lowest degree, ties to the lowest index. A binary min-heap of keys
+     * deg * (n + 1) + index with lazy deletion (stale keys are skipped when popped) makes the same
+     * choices as a full scan, without visiting all n unknowns at every step. */
+    Py_ssize_t heap_cap = n + 1, heap_n = 0;
+    for (Py_ssize_t i = 0; i < n; i++) heap_cap += deg[i];
+    int64_t *heap = malloc((size_t)(heap_cap > 0 ? heap_cap : 1) * 8);
+    if (!heap) { PyErr_NoMemory(); goto cleanup; }
+#define HEAP_PUSH(key) do { int64_t _k = (key); Py_ssize_t _p = heap_n++; \
+        while (_p > 0 && heap[(_p - 1) / 2] > _k) { heap[_p] = heap[(_p - 1) / 2]; _p = (_p - 1) / 2; } \
+        heap[_p] = _k; } while (0)
+    for (Py_ssize_t i = 0; i < n; i++) HEAP_PUSH(deg[i] * (n + 1) + i);
     for (Py_ssize_t step = 0; step < n; step++) {
         int64_t node = -1;
-        for (Py_ssize_t i = 0; i < n; i++) if (!done[i] && (node < 0 || deg[i] < deg[node])) node = i;
+        while (heap_n > 0) {
+            int64_t top = heap[0], last = heap[--heap_n];
+            Py_ssize_t p = 0;
+            for (;;) {  /* sift `last` down from the root */
+                Py_ssize_t ch = 2 * p + 1;
+                if (ch >= heap_n) break;
+                if (ch + 1 < heap_n && heap[ch + 1] < heap[ch]) ch++;
+                if (heap[ch] >= last) break;
+                heap[p] = heap[ch]; p = ch;
+            }
+            if (heap_n > 0) heap[p] = last;
+            int64_t i = top % (n + 1);
+            if (!done[i] && top / (n + 1) == deg[i]) { node = i; break; }
+        }
         done[node] = 1;
         newpos[node] = step;
         memcpy(nb, adj + node * W, (size_t)W * 8);
@@ -275,11 +309,22 @@ static PyObject *analyze(PyObject *self, PyObject *args) {
                 aj[j >> 6] &= ~(1ULL << (j & 63));
                 aj[node >> 6] &= ~(1ULL << (node & 63));
                 for (Py_ssize_t v = 0; v < W; v++) d += popcount64(aj[v]);
-                deg[j] = d;
+                if (d != deg[j]) {
+                    deg[j] = d;
+                    if (heap_n >= heap_cap) {  /* grow (rare: degrees rise with fill) */
+                        heap_cap *= 2;
+                        int64_t *grown = realloc(heap, (size_t)heap_cap * 8);
+                        if (!grown) { free(heap); PyErr_NoMemory(); goto cleanup; }
+                        heap = grown;
+                    }
+                    HEAP_PUSH(d * (n + 1) + j);
+                }
             }
         }
         memset(adj + node * W, 0, (size_t)W * 8);
     }
+#undef HEAP_PUSH
+    free(heap);
 
     /* 2. fill pattern of the permuted matrix */
     for (Py_ssize_t e = 0; e < nnz; e++) {
@@ -328,8 +373,20 @@ static PyObject *analyze(PyObject *self, PyObject *args) {
         uptrk[k + 1] = uptrk[k] + cu;
     }
     int64_t nL = lptrk[n], nU = uptrk[n];
-#define SLOT(i, j) ((i) == (j) ? (int64_t)(i) : ((i) > (j) ? n + lptrk[(j)] + rank_below(Lc + (j) * W, (i)) \
-                                                            : n + nL + uptrk[(i)] + rank_below(U + (i) * W, (j))))
+    /* Prefix bit counts per word, so the rank of a bit within its row is one popcount. */
+    preL = malloc((size_t)(n * W + 1) * 8);
+    preU = malloc((size_t)(n * W + 1) * 8);
+    if (!preL || !preU) { PyErr_NoMemory(); goto cleanup; }
+    for (Py_ssize_t k = 0; k < n; k++) {
+        int64_t sl = lptrk[k], su = uptrk[k];
+        for (Py_ssize_t w = 0; w < W; w++) {
+            preL[k * W + w] = sl; sl += popcount64(Lc[k * W + w]);
+            preU[k * W + w] = su; su += popcount64(U[k * W + w]);
+        }
+    }
+#define RANK(bits, pre, pos) ((pre)[(pos) >> 6] + popcount64((bits)[(pos) >> 6] & (((pos) & 63) ? ((1ULL << ((pos) & 63)) - 1) : 0)))
+#define SLOT(i, j) ((i) == (j) ? (int64_t)(i) : ((i) > (j) ? n + RANK(Lc + (j) * W, preL + (j) * W, (i)) \
+                                                            : n + nL + RANK(U + (i) * W, preU + (i) * W, (j))))
     for (Py_ssize_t e = 0; e < nnz; e++) input_slots[e] = SLOT(newpos[rows[e]], newpos[cols[e]]);
 
     /* 4. elimination program */
@@ -381,6 +438,7 @@ static PyObject *analyze(PyObject *self, PyObject *args) {
         free(ups); free(upslot);
     }
 #undef SLOT
+#undef RANK
     result = Py_BuildValue("(NNNNNNNNNNNNNn)",
         make_bytes(newpos, n), make_bytes(input_slots, nnz), make_bytes(pivots, npiv), make_bytes(l_ptr, npiv + 1),
         make_bytes(l_idx, nl), make_bytes(t_ptr, npiv + 1), make_bytes(t_idx, nt), make_bytes(t_l, nt), make_bytes(t_u, nt),
@@ -389,7 +447,7 @@ static PyObject *analyze(PyObject *self, PyObject *args) {
 cleanup:
     free(adj); free(U); free(Lc); free(nb); free(deg); free(newpos); free(lptrk); free(uptrk); free(done); free(input_slots);
     free(pivots); free(l_ptr); free(l_idx); free(t_ptr); free(t_idx); free(t_l); free(t_u);
-    free(l_rows); free(l_cols); free(u_rows); free(u_cols);
+    free(l_rows); free(l_cols); free(u_rows); free(u_cols); free(preL); free(preU);
     PyBuffer_Release(&b_r); PyBuffer_Release(&b_c);
     return result;
 }
