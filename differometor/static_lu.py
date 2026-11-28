@@ -136,6 +136,36 @@ class StaticLU:
         l_pivot = np.repeat(pivots_arr, np.diff(l_bounds))  # pivot of every L entry
         t_pivot = np.repeat(pivots_arr, np.diff(t_bounds))  # pivot of every update term
 
+        # The batched NumPy program and level schedules are only needed without the C kernel;
+        # they are built on first use (see _numpy_program / _numpy_schedules).
+        self._numpy_inputs = (slot, t_all, t_pivot, l_all, l_pivot, sl_all, su_all, pivots,
+                              l_bounds, t_bounds, t_flat)
+        self._program = None
+        self._sched = None
+
+        # Triangular structures (permuted indices): L strictly lower (unit diag), U strictly upper.
+        l_entries = [(i, k) for k in range(size) for i in col_sets[k]]
+        u_entries = [(k, j) for k in range(size) for j in row_sets[k]]
+        self.l_rows = np.array([e[0] for e in l_entries], dtype=np.int64)
+        self.l_cols = np.array([e[1] for e in l_entries], dtype=np.int64)
+        self.l_slots = np.array([slot[e] for e in l_entries], dtype=np.int64)
+        self.u_rows = np.array([e[0] for e in u_entries], dtype=np.int64)
+        self.u_cols = np.array([e[1] for e in u_entries], dtype=np.int64)
+        self.u_slots = np.array([slot[e] for e in u_entries], dtype=np.int64)
+        # Row-compressed dependencies for the C kernel: (order, ptr, cols, slots, diag).
+        self.kernel_sched = {
+            "L": _csr(self.l_rows, self.l_cols, self.l_slots, size, ascending=True, diag=False),
+            "U": _csr(self.u_rows, self.u_cols, self.u_slots, size, ascending=False, diag=True),
+            "Lt": _csr(self.l_cols, self.l_rows, self.l_slots, size, ascending=False, diag=False),
+            "Ut": _csr(self.u_cols, self.u_rows, self.u_slots, size, ascending=True, diag=True),
+        }
+
+    def _numpy_program(self):
+        if self._program is not None:
+            return self._program
+        size = self.size
+        (slot, t_all, t_pivot, l_all, l_pivot, sl_all, su_all, pivots,
+         l_bounds, t_bounds, t_flat) = self._numpy_inputs
         # Level schedule for the elimination: pivot k must wait for every pivot that updates an
         # entry of row k or column k (min(i, j) == k). Pivots on one level are independent: they
         # scale disjoint L columns and only read rows/columns that are already final.
@@ -179,30 +209,19 @@ class StaticLU:
                 program.append((l_all[l_index], diag, *update))
         self.program = program
         self.program_steps = len(program)
+        self._program = program
+        return program
 
-        # Triangular structures (permuted indices): L strictly lower (unit diag), U strictly upper.
-        l_entries = [(i, k) for k in range(size) for i in col_sets[k]]
-        u_entries = [(k, j) for k in range(size) for j in row_sets[k]]
-        self.l_rows = np.array([e[0] for e in l_entries], dtype=np.int64)
-        self.l_cols = np.array([e[1] for e in l_entries], dtype=np.int64)
-        self.l_slots = np.array([slot[e] for e in l_entries], dtype=np.int64)
-        self.u_rows = np.array([e[0] for e in u_entries], dtype=np.int64)
-        self.u_cols = np.array([e[1] for e in u_entries], dtype=np.int64)
-        self.u_slots = np.array([slot[e] for e in u_entries], dtype=np.int64)
-        # Row-compressed dependencies for the C kernel: (order, ptr, cols, slots, diag).
-        self.kernel_sched = {
-            "L": _csr(self.l_rows, self.l_cols, self.l_slots, size, ascending=True, diag=False),
-            "U": _csr(self.u_rows, self.u_cols, self.u_slots, size, ascending=False, diag=True),
-            "Lt": _csr(self.l_cols, self.l_rows, self.l_slots, size, ascending=False, diag=False),
-            "Ut": _csr(self.u_cols, self.u_rows, self.u_slots, size, ascending=True, diag=True),
-        }
-        # Level schedules: (solved rows, their dependency entries) per level.
-        self.sched = {
-            "L": _schedule(self.l_rows, self.l_cols, self.l_slots, size, ascending=True),
-            "U": _schedule(self.u_rows, self.u_cols, self.u_slots, size, ascending=False),
-            "Lt": _schedule(self.l_cols, self.l_rows, self.l_slots, size, ascending=False),
-            "Ut": _schedule(self.u_cols, self.u_rows, self.u_slots, size, ascending=True),
-        }
+    def _numpy_schedules(self):
+        if self._sched is None:
+            size = self.size
+            self._sched = {
+                "L": _schedule(self.l_rows, self.l_cols, self.l_slots, size, ascending=True),
+                "U": _schedule(self.u_rows, self.u_cols, self.u_slots, size, ascending=False),
+                "Lt": _schedule(self.l_cols, self.l_rows, self.l_slots, size, ascending=False),
+                "Ut": _schedule(self.u_cols, self.u_rows, self.u_slots, size, ascending=True),
+            }
+        return self._sched
 
     def factor(self, values):
         """values: (F, nnz) in the input (rows, columns) order. Returns packed factors (slots, F).
@@ -214,7 +233,7 @@ class StaticLU:
         if _kernel is not None:
             _kernel.factor(data, values.shape[0], *self.kernel_program)
             return data
-        for l_slots, diag, target, source_l, source_u in self.program:
+        for l_slots, diag, target, source_l, source_u in self._numpy_program():
             data[l_slots] /= data[diag]
             if target is not None:
                 data[target] -= data[source_l] * data[source_u]
@@ -253,15 +272,15 @@ class StaticLU:
         b = np.moveaxis(rhs, 0, 1)[self.old]  # (N, F[, D]) in pivot order
         diag = data[:self.size]
         if trans == "N":
-            y = _triangular(data, b, self.sched["L"], None)
-            x = _triangular(data, y, self.sched["U"], diag)
+            y = _triangular(data, b, self._numpy_schedules()["L"], None)
+            x = _triangular(data, y, self._numpy_schedules()["U"], diag)
         else:
             if trans == "H":
                 data = np.conj(data)
                 diag = data[:self.size]
             # (LU)^T = U^T L^T: lower solve with U^T, then upper solve with L^T.
-            y = _triangular(data, b, self.sched["Ut"], diag)
-            x = _triangular(data, y, self.sched["Lt"], None)
+            y = _triangular(data, b, self._numpy_schedules()["Ut"], diag)
+            x = _triangular(data, y, self._numpy_schedules()["Lt"], None)
         return np.moveaxis(x[self.new], 0, 1)
 
 
