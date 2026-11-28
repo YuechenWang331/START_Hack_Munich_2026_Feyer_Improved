@@ -19,3 +19,6 @@ fast*.png
 o0.*
 new*.json
 new*.png
+jax-diagnosis.txt
+diag.json
+diag.png
