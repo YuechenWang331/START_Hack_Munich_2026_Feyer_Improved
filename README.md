@@ -4,16 +4,31 @@ Team **Silly Entropy**'s second attempt at the Feyer **"Faster Physics"** case (
 make [Differometor](https://github.com/artificial-scientist-lab/Differometor)'s complete first run
 (imports, build, compile, forward, sensitivity, gradient) as fast as possible **without changing the physics**.
 
-| | Complete first run | Without imports |
+The scored number is the **complete first run including imports** (the winning entry, ALT CONTROL
+ELITE, was measured at 0.098 s that way with its own JAX-free harness).
+
+| Complete first run, imports included | Time |
+|---|---:|
+| Feyer baseline (Xeon 8468, 1 core) | 44.2 s |
+| Our first submission (judged, Xeon) | 3.51 s |
+| Winner, judged (Xeon 8468, 1 core) | 0.098 s |
+| Now, official `benchmark.py` (Apple M4) | 0.57 s |
+| Now, NumPy harness `benchmark_fast.py` (Apple M4, before the 29 Nov changes) | 0.108 s |
+
+Head to head on one Linux x86-64 core (same architecture as the judges' machine), first runs of
+fresh processes, alternating, medians of 10, both harnesses `PASS`:
+
+| Phase | Winner (`benchmark_native.py`) | Ours (`benchmark_fast.py`) |
 |---|---:|---:|
-| Feyer baseline (Xeon 8468, 1 core) | 44.2 s | 41.6 s |
-| Our first submission (judged, Xeon) | 3.51 s | — |
-| Now, official `benchmark.py` (Apple M4) | 0.57 s | ≈ 0.20 s |
-| Now, NumPy harness `benchmark_fast.py` (Apple M4) | 0.108 s | **≈ 0.058 s** |
+| Imports | 46 ms | 46 ms |
+| Build | 9 ms | 19 ms |
+| Forward | 29 ms | 32 ms |
+| Gradient | 8 ms | 13 ms |
+| **Complete first run** | **94 ms** | **111 ms** (was 146 ms on 28 Nov) |
 
 All runs print `PASS`: all 101 frequencies, all 193 variables, float64, max |Δ ln sensitivity| 5.4e-6
-(limit 1e-5), gradient checked against finite differences. M4 numbers are the second run of a fresh
-process; machines differ, so compare with the baseline as orders of magnitude.
+(limit 1e-5), gradient checked against finite differences. Machines differ, so compare with the
+baseline as orders of magnitude.
 
 **Presentation:** [presentation/Faster-Physics-EN.pdf](presentation/Faster-Physics-EN.pdf) (29 slides) ·
 [HTML version](presentation/Faster-Physics-EN.html) (open in a browser) ·
@@ -106,6 +121,14 @@ The physics is untouched: same component laws, same linear system (I − S)·a =
 | `tools/` | `run_benchmarks.sh`, `check_paths.py`, `check_variants.py`, profiling helpers |
 | `presentation/` | the English deck (PDF, HTML) and speaker notes |
 
+## Ideas taken from the winning entry
+
+After the event we compared our code with [ALT CONTROL ELITE's repository](https://github.com/mpb700/start-hack-munich-2026-feyer)
+and adopted three of its ideas in our own code: keeping the starting signal and noise matrices as
+non-zero positions instead of dense arrays, doing the sideband expansion of the build on Python
+lists, and the start-up measures in `benchmark_fast.py` (no garbage collection during imports, no
+NumPy docstring modules, `numpy.linalg` loaded on use; `--plain` turns them off).
+
 ## Lessons from the first attempt
 
 Our first submission ([repository](https://github.com/YuechenWang331/START_Hack_Munich_2026_Feyer_Faster_Physics))
@@ -115,7 +138,7 @@ backward pass refactorised every matrix, and component derivatives were rebuilt 
 
 ## Open questions
 
-- Whether Feyer accepts a JAX-free harness, and whether the leaderboard's setup time excludes imports.
+- The remaining gap to the winner is mostly the build (~10 ms) and the gradient (~4 ms).
 - Timings on a single Xeon-like core, for a fair comparison with the leaderboard.
 
 ## Background
