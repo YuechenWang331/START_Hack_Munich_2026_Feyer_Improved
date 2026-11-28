@@ -1,0 +1,20 @@
+{
+  "upstream_repository": "https://github.com/artificial-scientist-lab/Differometor",
+  "upstream_commit": "b0dc7c79e7c72a1b010174f6bdcad01efa51d6ff",
+  "simulator_modified": false,
+  "challenge": "Feyer \u2014 Faster Physics, START Hack Munich 2026",
+  "files": {
+    "differometor/__init__.py": "505d559d5a17409680a91f555882edf23f78cbb7c98ee28845018fa9bfeba7e7",
+    "differometor/build.py": "f1fdff78515500f5912907537dbedecf30c3915fa949b820bf2ad81b4c062771",
+    "differometor/components.py": "2e857e19d468d94b46594f71a76221d9d8b677bad05f6cf03b9e57b0e1613593",
+    "differometor/plot.py": "16735e0fb14902f2c024e3da9f2655cbea634c4dd9e06c48af1247e12d0cf606",
+    "differometor/setups.py": "478b1a7391b28604c36d8245e13ffa4f6d0f6dc32eeac6c6feaf5c08aa06a76b",
+    "differometor/simulate.py": "a67c5fb0f08764037aa49ecd35bf340afc1634450db0136b20ed042a0c3a5ab9",
+    "differometor/utils.py": "73ee8a862cbc435363904addc363071ed7dc8b1546956f82e1746998fe3b09ff"
+  },
+  "fixtures": {
+    "examples/data/aligo_test_data.json": "e3419da07888d0260800be08ba873dc22518de0b103582740cc447e0014c5cb4",
+    "examples/data/uifo_800_3000.json": "ff4ba353a2a03cdce7f3e61bad729c2e00888d842c28ba9cf699f95afb87e138",
+    "examples/data/uifo_800_3000_test_data.json": "726f2cfe6986cb991fa48d5a28127b9330c3dc7e69d5bd193c8748acef03adc3"
+  }
+}
