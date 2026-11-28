@@ -21,11 +21,11 @@ PHASES = ("Initialize CPU backend", "Build optical setup and prepare inputs",
           "Gradient: trace / lower", "Gradient: compile", "Complete first-run total")
 
 VARIANTS = [
-    ("package default (O0, no fusion emitters)", {}),
-    ("no extra XLA flags", {"DIFFEROMETOR_KEEP_XLA_FLAGS": "1"}),
-    ("default + thunk runtime off", {"XLA_FLAGS": "--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_use_fusion_emitters=false --xla_cpu_use_thunk_runtime=false"}),
-    ("default + codegen split 1", {"XLA_FLAGS": "--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_use_fusion_emitters=false --xla_cpu_parallel_codegen_split_count=1"}),
-    ("default + both", {"XLA_FLAGS": "--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true --xla_cpu_use_fusion_emitters=false --xla_cpu_use_thunk_runtime=false --xla_cpu_parallel_codegen_split_count=1"}),
+    ("package default", {}),
+    ("no traceback locations", {"JAX_TRACEBACK_IN_LOCATIONS_LIMIT": "0", "JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS": "false"}),
+    ("no tracebacks + no source info", {"JAX_TRACEBACK_IN_LOCATIONS_LIMIT": "0", "JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS": "false",
+                                        "JAX_TRACEBACK_FILTERING": "off"}),
+    ("tracebacks off + build timing", {"JAX_TRACEBACK_IN_LOCATIONS_LIMIT": "0", "DIFFEROMETOR_TIMING": "1"}),
 ]
 
 
@@ -39,6 +39,9 @@ def run_benchmark(env_extra):
         tail = (result.stderr or result.stdout).strip().splitlines()[-3:]
         return None, " | ".join(tail)
     values = {}
+    build_lines = [line.strip() for line in result.stdout.splitlines() if line.strip().startswith("[build]")]
+    if build_lines:
+        values["_build"] = build_lines
     for line in result.stdout.splitlines():
         for phase in PHASES:
             if line.startswith(phase):
@@ -88,11 +91,14 @@ def main():
         if values is None:
             lines.append(f"- {name}: failed ({status})")
             continue
+        build_lines = values.pop("_build", None)
         compile_total = sum(v for k, v in values.items() if "trace" in k or "compile" in k)
         detail = ", ".join(f"{k.split(':')[0][:4]}{'-T' if 'trace' in k else '-C' if 'compile' in k else ''} {v:.3f}"
                            for k, v in values.items() if k != "Complete first-run total")
         lines.append(f"- {name}: total {values.get('Complete first-run total', float('nan')):.3f}, "
                      f"trace+compile {compile_total:.3f} [{status}]\n    {detail}")
+        if build_lines:
+            lines.append("    our build steps: " + "; ".join(build_lines))
     lines.append("\nPart 2: official readout in isolation")
     lines.append(part2())
     OUT.write_text("\n".join(lines) + "\n")
