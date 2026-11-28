@@ -202,6 +202,68 @@ def _evaluate(parameters, groups, output_indices, cotangent=None, varying_column
     return coefficients if cotangent is None else gradient
 
 
+def evaluate_with_tape(parameters, groups, output_indices, varying_columns=None, needed_columns=None):
+    """
+    Forward evaluation that also records the local derivatives the reverse pass needs.
+
+    Groups with inputs whose gradient is needed are evaluated once with dual numbers: the value
+    part gives the coefficients and the derivative part is kept on a tape. `apply_tape` then
+    turns output cotangents into parameter gradients with one multiply-add and one bincount,
+    without evaluating the component laws again ("fused gradient recording").
+    """
+    parameters = np.asarray(parameters)
+    batch_size, width_params = parameters.shape
+    layout = _layout(groups, output_indices, varying_columns, needed_columns)
+    coefficients = np.empty((batch_size, np.asarray(output_indices[0]).size), dtype=np.complex128)
+    tape = []
+    for function, indices, selected, local_rows, local_columns, varies, active, writes_by_column in layout:
+        count, width = indices.shape
+        constant = batch_size > 1 and not varies
+        rows_in = 1 if constant else batch_size
+        inputs = parameters[:rows_in, indices]
+        if not active:
+            outputs = function(tuple(np.moveaxis(inputs, -1, 0)))
+            values = np.stack([np.broadcast_to(x, (rows_in, count)) for x in outputs], axis=-1)
+            coefficients[:, selected] = values[:, local_rows, local_columns]
+            continue
+        n_active = len(active)
+        basis = np.eye(n_active)[:, :, None, None]
+        dual_inputs = [inputs[..., col] for col in range(width)]
+        for slot, col in enumerate(active):
+            dual_inputs[col] = _Dual(inputs[..., col], basis[:, slot])
+        outputs = function(dual_inputs)
+        values = np.stack([np.broadcast_to(o.value if isinstance(o, _Dual) else o, (rows_in, count))
+                           for o in outputs], axis=-1)
+        coefficients[:, selected] = values[:, local_rows, local_columns]
+        columns_used = indices[:, active]
+        for column, output in enumerate(outputs):
+            if not isinstance(output, _Dual) or column not in writes_by_column:
+                continue
+            writes, rows = writes_by_column[column]
+            direction = np.broadcast_to(output.derivative, (n_active, rows_in, count))
+            partial = np.moveaxis(direction[:, :, rows], 0, -1)  # (rows_in, n_writes, n_active)
+            flat = (np.arange(rows_in)[:, None, None] * width_params + columns_used[rows][None])
+            flat = np.broadcast_to(flat, partial.shape)
+            tape.append((constant, selected[writes], partial, flat.ravel()))
+    return coefficients, tape
+
+
+def apply_tape(tape, cotangent, shape):
+    """Parameter-row gradients (shape) from output cotangents and a tape of evaluate_with_tape."""
+    cotangent = np.asarray(cotangent)
+    flats, weights = [], []
+    for constant, columns, partial, flat in tape:
+        g = cotangent[:, columns]
+        if constant:
+            g = g.sum(axis=0, keepdims=True)
+        weights.append(np.real(g[:, :, None] * partial).ravel())
+        flats.append(flat)
+    if not flats:
+        return np.zeros(shape)
+    return np.bincount(np.concatenate(flats), weights=np.concatenate(weights),
+                       minlength=shape[0] * shape[1]).reshape(shape)
+
+
 _LAYOUTS = {}
 
 

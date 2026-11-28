@@ -122,7 +122,11 @@ def forward(plan, optimized, keep=True):
 
     # Carrier: dense, solved once per carrier sweep row.
     pc = _expand(p, plan.carrier_changing_indices, plan.carrier_changing_values)
-    carrier_coefficients = _host._evaluate(np.real(pc), plan.carrier_groups, plan.carrier_outputs)
+    if keep:
+        carrier_coefficients, carrier_tape = _host.evaluate_with_tape(
+            np.real(pc), plan.carrier_groups, plan.carrier_outputs, needed_columns=plan.needed_columns)
+    else:
+        carrier_coefficients = _host._evaluate(np.real(pc), plan.carrier_groups, plan.carrier_outputs)
     augmented = np.repeat(plan.carrier_matrix[None], pc.shape[0], axis=0)
     rows, cols = plan.carrier_matrix_indices
     augmented[:, rows, cols] = carrier_coefficients
@@ -132,7 +136,12 @@ def forward(plan, optimized, keep=True):
     # Signal matrix values for every frequency.
     ps = _expand(pc, plan.signal_changing_indices, plan.signal_changing_values)
     real_ps = np.real(ps)
-    signal_coefficients = _host._evaluate(real_ps, plan.signal_groups, plan.signal_outputs,
+    if keep:
+        signal_coefficients, signal_tape = _host.evaluate_with_tape(
+            real_ps, plan.signal_groups, plan.signal_outputs,
+            varying_columns=plan.signal_changing_indices, needed_columns=plan.needed_columns)
+    else:
+        signal_coefficients = _host._evaluate(real_ps, plan.signal_groups, plan.signal_outputs,
                                               varying_columns=plan.signal_changing_indices)
     values0 = np.repeat(plan.signal_base[None], ps.shape[0], axis=0)
     values0[:, plan.signal_matrix_indices] = signal_coefficients
@@ -171,7 +180,12 @@ def forward(plan, optimized, keep=True):
                           lu.solve(factors, adjoint_rhs, "H"), "H")
 
     # Quantum noise from the detector weights (A^H w = c  =>  c^H A^-1 Q w = w^H Q w).
-    noise_coefficients = _host._evaluate(real_ps, plan.noise_groups, plan.noise_outputs,
+    if keep:
+        noise_coefficients, noise_tape = _host.evaluate_with_tape(
+            real_ps, plan.noise_groups, plan.noise_outputs,
+            varying_columns=plan.signal_changing_indices, needed_columns=plan.needed_columns)
+    else:
+        noise_coefficients = _host._evaluate(real_ps, plan.noise_groups, plan.noise_outputs,
                                              varying_columns=plan.signal_changing_indices)
     noise_values = np.repeat(plan.noise_base[None], frequency_count, axis=0)
     noise_values[:, plan.noise_matrix_indices] = noise_coefficients
@@ -186,7 +200,8 @@ def forward(plan, optimized, keep=True):
     _pending[token] = dict(
         p=p, pre_link=pre_link, phases=phases, pc=pc, ps=ps, carrier_matrices=carrier_matrices,
         carrier=carrier, values0=values0, selection=selection, solution=solution, weights=weights,
-        factors=factors, system_values=system_values, adjoint_rhs=adjoint_rhs, noise_values=noise_values, qw=qw, noise=noise, noise_shape=noise.shape, opt_count=optimized.size)
+        factors=factors, system_values=system_values, adjoint_rhs=adjoint_rhs,
+        carrier_tape=carrier_tape, signal_tape=signal_tape, noise_tape=noise_tape, noise_values=noise_values, qw=qw, noise=noise, noise_shape=noise.shape, opt_count=optimized.size)
     while len(_pending) > _MAX_PENDING:
         _pending.pop(next(iter(_pending)))
     return carrier.T, solution.T, np.squeeze(noise), token
@@ -294,13 +309,9 @@ def backward(plan, token, carrier_bar_t, signal_bar_t, noise_bar, optimized=None
         np.add.at(p_bar, plan.qhd_parameter_indices, angle_bar)
 
     # Signal and noise coefficients -> expanded signal parameter rows.
-    real_ps = np.real(s["ps"])
-    ps_bar = _host._evaluate(real_ps, plan.signal_groups, plan.signal_outputs,
-                             values0_bar[:, plan.signal_matrix_indices],
-                             varying_columns=plan.signal_changing_indices, needed_columns=plan.needed_columns)
-    ps_bar += _host._evaluate(real_ps, plan.noise_groups, plan.noise_outputs,
-                              noise_values_bar[:, plan.noise_matrix_indices],
-                              varying_columns=plan.signal_changing_indices, needed_columns=plan.needed_columns)
+    ps_shape = s["ps"].shape
+    ps_bar = _host.apply_tape(s["signal_tape"], values0_bar[:, plan.signal_matrix_indices], ps_shape)
+    ps_bar += _host.apply_tape(s["noise_tape"], noise_values_bar[:, plan.noise_matrix_indices], ps_shape)
     ps_bar[:, plan.signal_changing_indices] = 0
     pc_bar = _reduce_rows(ps_bar, s["pc"].shape[0])
 
@@ -311,8 +322,7 @@ def backward(plan, token, carrier_bar_t, signal_bar_t, noise_bar, optimized=None
         augmented_bar[i, :, :-1] = -lam[:, None] * carrier[i][None, :]
         augmented_bar[i, :, -1] = lam
     rows, cols = plan.carrier_matrix_indices
-    pc_bar += _host._evaluate(np.real(s["pc"]), plan.carrier_groups, plan.carrier_outputs,
-                              augmented_bar[:, rows, cols], needed_columns=plan.needed_columns)
+    pc_bar += _host.apply_tape(s["carrier_tape"], augmented_bar[:, rows, cols], s["pc"].shape)
     pc_bar[:, plan.carrier_changing_indices] = 0
     p_bar += pc_bar.sum(axis=0)
 
