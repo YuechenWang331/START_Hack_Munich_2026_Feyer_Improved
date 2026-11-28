@@ -34,7 +34,9 @@ to match phase conventions and signs.
 
 from __future__ import annotations
 
-import jax.numpy as jnp
+from differometor._lazy import LazyModule
+
+jnp = LazyModule("jax.numpy")  # JAX is imported on first use only
 import numpy as np
 
 

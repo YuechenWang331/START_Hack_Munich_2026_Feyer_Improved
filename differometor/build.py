@@ -36,10 +36,14 @@ Noise system:
 The code below is intentionally explicit about shapes and index transforms, because silent off-by-one
 or block-shift errors are difficult to debug in linearized optical simulations.
 """
+from __future__ import annotations
+
 
 import numpy as np
-import jax
-import jax.numpy as jnp
+from differometor._lazy import LazyModule, is_jax_array
+
+jax = LazyModule("jax")
+jnp = LazyModule("jax.numpy")  # JAX is imported on first use only
 from differometor.setups import Setup
 from collections import defaultdict
 from differometor.components import (
@@ -260,7 +264,7 @@ def to_value_systems(simulation_arrays: dict, carrier_size: int) -> dict:
 
 def _reshape_to_row(values):
     """`values.reshape(1, -1)` on the host when that cannot change the result's JAX type."""
-    if isinstance(values, jax.Array) and not values.weak_type:
+    if is_jax_array(values) and not values.weak_type:
         return _device_array(np.asarray(values).reshape(1, -1))
     return values.reshape(1, -1)
 
@@ -2006,7 +2010,7 @@ def prepare_arrays(
         if len(changing_values.shape) == 1:
             changing_values = _reshape_to_row(changing_values)
         # JAX arrays are immutable, so only host (NumPy) inputs need a defensive copy.
-        signal_changing_values = changing_values if isinstance(changing_values, jax.Array) else changing_values.copy()
+        signal_changing_values = changing_values if is_jax_array(changing_values) else changing_values.copy()
 
     if len(carrier_changing_parameter_indices) != 0 and len(signal_changing_parameter_indices) != 0:
         raise ValueError("This combination of changing component-parameter pairs is not supported yet.")

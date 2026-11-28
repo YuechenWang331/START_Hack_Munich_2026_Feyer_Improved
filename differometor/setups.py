@@ -36,7 +36,9 @@ Design notes
 from __future__ import annotations
 
 import numpy as np
-import jax.numpy as jnp
+from differometor._lazy import LazyModule
+
+jnp = LazyModule("jax.numpy")  # JAX is imported on first use only
 
 from collections import defaultdict
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union

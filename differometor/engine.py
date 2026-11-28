@@ -87,7 +87,16 @@ def _expand(rows, indices, values):
 
 def _linking(plan):
     from differometor.build import LINKING_FUNCTIONS
-    return [LINKING_FUNCTIONS[int(i)] for i in plan.linking_function_indices]
+    return [_host_function(LINKING_FUNCTIONS[int(i)]) for i in plan.linking_function_indices]
+
+
+def _host_function(function):
+    """Use NumPy's ufunc for a `jax.numpy` ufunc (e.g. jnp.sqrt) when evaluating on the host."""
+    module = getattr(function, "__module__", "") or ""
+    name = getattr(function, "__name__", "")
+    if module.startswith("jax") and isinstance(getattr(np, name, None), np.ufunc):
+        return getattr(np, name)
+    return function
 
 
 def forward(plan, optimized, keep=True):

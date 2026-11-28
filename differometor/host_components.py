@@ -1,7 +1,6 @@
 """Experimental batched NumPy kernels for real physical component inputs."""
 from types import FunctionType
 
-import jax
 import numpy as np
 
 from differometor import components
@@ -197,23 +196,36 @@ def _backward_host(parameters, groups, output_indices, cotangent):
     return _evaluate(parameters, groups, output_indices, cotangent)
 
 
-@jax.custom_vjp
-def component_outputs(parameters, groups, output_indices):
-    output = jax.ShapeDtypeStruct((parameters.shape[0], output_indices[0].shape[0]), np.complex128)
-    return jax.pure_callback(_forward_host, output, parameters, groups, output_indices,
-                             vmap_method="sequential")
+def _make_component_outputs():
+    """JAX wrapper (custom VJP around the NumPy kernels); used by `legacy_simulate`."""
+    import jax
 
-
-def _forward(parameters, groups, output_indices):
-    return component_outputs(parameters, groups, output_indices), (parameters, groups, output_indices)
-
-
-def _backward(residuals, cotangent):
-    parameters, groups, output_indices = residuals
-    output = jax.ShapeDtypeStruct(parameters.shape, parameters.dtype)
-    gradient = jax.pure_callback(_backward_host, output, parameters, groups, output_indices, cotangent,
+    @jax.custom_vjp
+    def component_outputs(parameters, groups, output_indices):
+        output = jax.ShapeDtypeStruct((parameters.shape[0], output_indices[0].shape[0]), np.complex128)
+        return jax.pure_callback(_forward_host, output, parameters, groups, output_indices,
                                  vmap_method="sequential")
-    return gradient, None, None
 
 
-component_outputs.defvjp(_forward, _backward)
+    def _forward(parameters, groups, output_indices):
+        return component_outputs(parameters, groups, output_indices), (parameters, groups, output_indices)
+
+
+    def _backward(residuals, cotangent):
+        parameters, groups, output_indices = residuals
+        output = jax.ShapeDtypeStruct(parameters.shape, parameters.dtype)
+        gradient = jax.pure_callback(_backward_host, output, parameters, groups, output_indices, cotangent,
+                                     vmap_method="sequential")
+        return gradient, None, None
+
+
+    component_outputs.defvjp(_forward, _backward)
+    return component_outputs
+
+
+def __getattr__(name):
+    if name == "component_outputs":
+        value = _make_component_outputs()
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
