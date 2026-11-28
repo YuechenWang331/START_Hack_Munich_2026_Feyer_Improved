@@ -86,6 +86,21 @@ from differometor.components import (
 # ---------------------------------------------------------------------
 
 LINKING_FUNCTIONS = []
+
+_FUNCTION_POSITIONS = {}
+
+
+def _function_index(function):
+    """FUNCTIONS.index(function), from a dict of first positions (rebuilt if FUNCTIONS changes)."""
+    if _FUNCTION_POSITIONS.get("_n") != len(FUNCTIONS):
+        _FUNCTION_POSITIONS.clear()
+        for position, item in enumerate(FUNCTIONS):
+            _FUNCTION_POSITIONS.setdefault(item, position)
+        _FUNCTION_POSITIONS["_n"] = len(FUNCTIONS)
+    try:
+        return _FUNCTION_POSITIONS[function]
+    except KeyError:
+        return FUNCTIONS.index(function)  # raises ValueError like before
 """
 Global registry of parameter-linking functions.
 
@@ -955,7 +970,7 @@ def build(setup: Setup):
                 output_column_indices=np.array([0]),
                 system_matrix_row_indices=np.array([system_size * 2 + signal_index]),
                 system_matrix_column_indices=np.array([-1]),
-                function_indices=[FUNCTIONS.index(signal_function)],
+                function_indices=[_function_index(signal_function)],
             )
 
         # -----------------------------
@@ -1035,7 +1050,7 @@ def build(setup: Setup):
                     output_column_indices=np.array([0]),
                     system_matrix_row_indices=np.array([component_index]),
                     system_matrix_column_indices=np.array([-1]),
-                    function_indices=[FUNCTIONS.index(laser)],
+                    function_indices=[_function_index(laser)],
                 )
 
                 set_instructions(
@@ -1045,7 +1060,7 @@ def build(setup: Setup):
                     output_column_indices=np.array([0]),
                     system_matrix_row_indices=np.array([component_index]),
                     system_matrix_column_indices=np.array([component_index]),
-                    function_indices=[FUNCTIONS.index(vacuum_quantum_noise)],
+                    function_indices=[_function_index(vacuum_quantum_noise)],
                     system_size_for_sidebands=system_size,
                 )
 
@@ -1074,7 +1089,7 @@ def build(setup: Setup):
                     system_matrix_column_indices=np.array(
                         [component_index, component_index + system_size, component_index + system_size, component_index]
                     ),
-                    function_indices=[FUNCTIONS.index(squeezer)],
+                    function_indices=[_function_index(squeezer)],
                 )
 
         # -----------------------------
@@ -1251,7 +1266,7 @@ def build(setup: Setup):
                 output_column_indices=output_column_indices,
                 system_matrix_row_indices=system_matrix_row_indices,
                 system_matrix_column_indices=system_matrix_column_indices,
-                function_indices=[FUNCTIONS.index(surface)],
+                function_indices=[_function_index(surface)],
             )
 
             # Signal update instructions: same surface function but sideband-aware frequency.
@@ -1262,7 +1277,7 @@ def build(setup: Setup):
                 output_column_indices=output_column_indices,
                 system_matrix_row_indices=system_matrix_row_indices,
                 system_matrix_column_indices=system_matrix_column_indices,
-                function_indices=[FUNCTIONS.index(surface)],
+                function_indices=[_function_index(surface)],
                 system_size_for_sidebands=system_size,
             )
 
@@ -1274,7 +1289,7 @@ def build(setup: Setup):
                 output_column_indices=noise_output_column_indices,
                 system_matrix_row_indices=noise_system_matrix_indices,
                 system_matrix_column_indices=noise_system_matrix_indices,
-                function_indices=[FUNCTIONS.index(loss_quantum_noise)],
+                function_indices=[_function_index(loss_quantum_noise)],
                 system_size_for_sidebands=system_size,
             )
 
@@ -1293,9 +1308,9 @@ def build(setup: Setup):
 
             target_property = setup.nodes[signal]["target_property"]
             if target_property == "amplitude":
-                function_indices.extend([FUNCTIONS.index(laser_amplitude_modulation), FUNCTIONS.index(laser_amplitude_modulation)])
+                function_indices.extend([_function_index(laser_amplitude_modulation), _function_index(laser_amplitude_modulation)])
             elif target_property == "frequency":
-                function_indices.extend([FUNCTIONS.index(laser_frequency_modulation), FUNCTIONS.index(laser_frequency_modulation_lower)])
+                function_indices.extend([_function_index(laser_frequency_modulation), _function_index(laser_frequency_modulation_lower)])
             else:
                 raise ValueError("Target property for laser modulation has to be either amplitude or frequency.")
 
@@ -1388,11 +1403,11 @@ def build(setup: Setup):
                 system_matrix_row_indices=system_matrix_row_indices,
                 system_matrix_column_indices=system_matrix_column_indices,
                 function_indices=[
-                    FUNCTIONS.index(susceptibility),
-                    FUNCTIONS.index(force_calculation_left),
-                    FUNCTIONS.index(force_calculation_right),
-                    FUNCTIONS.index(corrected_optomechanical_phase_left),
-                    FUNCTIONS.index(corrected_optomechanical_phase_right),
+                    _function_index(susceptibility),
+                    _function_index(force_calculation_left),
+                    _function_index(force_calculation_right),
+                    _function_index(corrected_optomechanical_phase_left),
+                    _function_index(corrected_optomechanical_phase_right),
                 ],
                 carrier_indices=np.array(
                     [
@@ -1476,11 +1491,11 @@ def build(setup: Setup):
                 system_matrix_row_indices=system_matrix_row_indices,
                 system_matrix_column_indices=system_matrix_column_indices,
                 function_indices=[
-                    FUNCTIONS.index(susceptibility),
-                    FUNCTIONS.index(force_calculation_left),
-                    FUNCTIONS.index(force_calculation_right),
-                    FUNCTIONS.index(corrected_optomechanical_phase_left),
-                    FUNCTIONS.index(corrected_optomechanical_phase_right),
+                    _function_index(susceptibility),
+                    _function_index(force_calculation_left),
+                    _function_index(force_calculation_right),
+                    _function_index(corrected_optomechanical_phase_left),
+                    _function_index(corrected_optomechanical_phase_right),
                 ],
                 carrier_indices=np.array(
                     [
@@ -1551,7 +1566,7 @@ def build(setup: Setup):
             output_column_indices=np.array([0, 0]),
             system_matrix_row_indices=np.array([source_input_index, target_input_index]),
             system_matrix_column_indices=np.array([target_output_index, source_output_index]),
-            function_indices=[FUNCTIONS.index(space)],
+            function_indices=[_function_index(space)],
         )
 
         # Signal run: update both sidebands. Lower sideband uses `space_lower`.
@@ -1582,7 +1597,7 @@ def build(setup: Setup):
                     source_output_index + system_size,
                 ]
             ),
-            function_indices=[FUNCTIONS.index(space), FUNCTIONS.index(space_lower)],
+            function_indices=[_function_index(space), _function_index(space_lower)],
         )
 
         # Space strain signals inject into the signal connector columns.
@@ -1616,7 +1631,7 @@ def build(setup: Setup):
                 output_row_indices=np.repeat(np.arange(space_signal_number * 2), 2),
                 system_matrix_row_indices=system_matrix_row_indices,
                 system_matrix_column_indices=system_matrix_column_indices,
-                function_indices=[FUNCTIONS.index(space_modulation), FUNCTIONS.index(space_modulation_lower)] * space_signal_number,
+                function_indices=[_function_index(space_modulation), _function_index(space_modulation_lower)] * space_signal_number,
                 carrier_indices=np.array([source_input_index, target_input_index, source_input_index, target_input_index] * space_signal_number),
                 carrier_row_indices=system_matrix_row_indices,
                 carrier_column_indices=system_matrix_column_indices,
@@ -1645,7 +1660,7 @@ def build(setup: Setup):
             output_column_indices=np.array([0]),
             system_matrix_row_indices=np.array([port_index]),
             system_matrix_column_indices=np.array([port_index]),
-            function_indices=[FUNCTIONS.index(vacuum_quantum_noise)],
+            function_indices=[_function_index(vacuum_quantum_noise)],
             system_size_for_sidebands=system_size,
         )
 
@@ -1750,6 +1765,18 @@ def pairs_to_arrays(
     - If an instruction set is empty, a dummy update is produced to keep array shapes valid.
     - The signal arrays may include additional arrays that reference carrier solution entries.
     """
+    # parameter_names.index() scans a list of ~1,000 names per lookup; a dict of first positions
+    # gives the same answers (ValueError for a missing name) in constant time.
+    _first_position = {}
+    for _position, _name in enumerate(parameter_names):
+        _first_position.setdefault(_name, _position)
+
+    def _name_index(name):
+        try:
+            return _first_position[name]
+        except KeyError:
+            raise ValueError(f"{name!r} is not in list") from None
+
     optimized_parameter_indices = []
     optimization_value_indices = []
 
@@ -1783,7 +1810,7 @@ def pairs_to_arrays(
 
         if "output_row_indices" in instruction:
             signal_arrays["output_row_indices"].append(instruction["output_row_indices"].flatten() + signal_component_number)
-            individual_rows = len(_np.unique(instruction["output_row_indices"]))
+            individual_rows = len(set(np.ravel(instruction["output_row_indices"]).tolist()))
             signal_component_number += individual_rows
         else:
             signal_arrays["output_row_indices"].append(np.ones(len(instruction["output_column_indices"])) * signal_component_number)
@@ -1841,14 +1868,14 @@ def pairs_to_arrays(
         if not isinstance(optimization_pair[0], list):
             optimized_component, optimized_parameter = optimization_pair
             try:
-                optimized_parameter_indices.append(parameter_names.index(f"{optimized_component}_{optimized_parameter}"))
+                optimized_parameter_indices.append(_name_index(f"{optimized_component}_{optimized_parameter}"))
                 optimization_value_indices.append(ix)
             except ValueError:
                 pass
         else:
             for optimized_component, optimized_parameter in optimization_pair:
                 try:
-                    optimized_parameter_indices.append(parameter_names.index(f"{optimized_component}_{optimized_parameter}"))
+                    optimized_parameter_indices.append(_name_index(f"{optimized_component}_{optimized_parameter}"))
                     optimization_value_indices.append(ix)
                 except ValueError:
                     pass
@@ -1859,9 +1886,9 @@ def pairs_to_arrays(
     # Compile changing parameter indices for sweeps.
     for changing_component, changing_parameter in changing_pairs:
         if changing_component in signal_components:
-            signal_changing_parameter_indices.append(parameter_names.index(f"{changing_component}_{changing_parameter}"))
+            signal_changing_parameter_indices.append(_name_index(f"{changing_component}_{changing_parameter}"))
         else:
-            carrier_changing_parameter_indices.append(parameter_names.index(f"{changing_component}_{changing_parameter}"))
+            carrier_changing_parameter_indices.append(_name_index(f"{changing_component}_{changing_parameter}"))
             append_information(parameter_instructions, carrier_arrays, changing_component, carrier_components)
 
     def combine_arrays(arrays: dict, signal: bool = False):
@@ -1886,7 +1913,7 @@ def pairs_to_arrays(
         if len(arrays["function_input_indices"]) == 0:
             # Dummy update that leaves matrices unchanged.
             grouped_inputs, grouped_rows, output_indices = _group_by_function(
-                np.array([[0, 0, 0]]), [FUNCTIONS.index(dummy_function)], np.array([[0], [0]])
+                np.array([[0, 0, 0]]), [_function_index(dummy_function)], np.array([[0], [0]])
             )
             return (grouped_inputs, grouped_rows, _device_array(output_indices, dtype=int), _device_array([[0], [0]]))
 
