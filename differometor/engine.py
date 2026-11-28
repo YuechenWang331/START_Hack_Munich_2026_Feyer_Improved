@@ -87,6 +87,21 @@ class Plan:
         self.output_noise_shape = tuple(d for d in self.noise_shape if d != 1)
         from differometor.static_lu import StaticLU
         self.static_lu = StaticLU(self.system_rows, self.system_columns, self.size)
+        # Sparse carrier LU (C kernel only): pattern of the square part plus the unit diagonal.
+        from differometor import static_lu as _slu
+        self.carrier_lu = None
+        if _slu._kernel is not None:
+            n_c = self.carrier_size
+            pattern = self.carrier_matrix[:, :n_c] != 0
+            rows_c, cols_c = self.carrier_matrix_indices
+            cols_c = np.asarray(cols_c) % (n_c + 1)  # -1 addresses the right-hand side column
+            square = cols_c < n_c
+            pattern[rows_c[square], cols_c[square]] = True
+            pattern[np.arange(n_c), np.arange(n_c)] = True
+            self.carrier_rows_lu, self.carrier_cols_lu = np.nonzero(pattern)
+            self.carrier_lu = StaticLU(self.carrier_rows_lu, self.carrier_cols_lu, n_c)
+            self.carrier_square = square
+        self.pair_products = getattr(_slu._kernel, "pair_products", None)
         # Entry-major fast path: one detector and one carrier row (the common case).
         self.fast_path = detectors == 1 and self.carrier_rows == 1 and FAST_PATH
         self.conjugate_entries = np.flatnonzero(self.signal_conjugate)
@@ -427,7 +442,13 @@ def _forward_fast(plan, optimized, keep):
     rows, cols = plan.carrier_matrix_indices
     augmented[rows, cols] = carrier_coefficients[0]
     carrier_matrix = augmented[:, :-1]
-    carrier = np.linalg.solve(carrier_matrix, augmented[:, -1])  # (CN,)
+    if plan.carrier_lu is not None:
+        carrier_factors = plan.carrier_lu.factor_entries(
+            carrier_matrix[plan.carrier_rows_lu, plan.carrier_cols_lu][:, None])
+        carrier = plan.carrier_lu.solve_nf(carrier_factors, augmented[:, -1:], "N")[:, 0]
+    else:
+        carrier_factors = None
+        carrier = np.linalg.solve(carrier_matrix, augmented[:, -1])  # (CN,)
 
     # Signal matrix values, entry-major (E, F).
     ps = _expand(pc, plan.signal_changing_indices, plan.signal_changing_values)
@@ -476,6 +497,7 @@ def _forward_fast(plan, optimized, keep):
     token = next(_tokens)
     _pending[token] = dict(
         fast=True, p=p, pre_link=pre_link, phases=phases, pc=pc, ps=ps, carrier=carrier,
+        carrier_factors=carrier_factors,
         carrier_matrix=carrier_matrix, values0=values0, selection=selection, c_vec=c_vec,
         solution=solution, weights=weights, factors=factors, system_values=system_values,
         noise_values=noise_values, qw=qw, noise=noise, opt_count=optimized.size,
@@ -515,7 +537,12 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
         lam = lu.solve_nf(factors, solution_bar, "T")
     q = lu.solve_nf(factors, np.conj(weights_bar), "N")
     r, c = plan.system_rows, plan.system_columns
-    system_bar = -lam[r] * solution[c] - np.conj(weights[r]) * q[c]  # (nnz, F)
+    if plan.pair_products is not None:
+        system_bar = np.empty((r.size, frequency_count), dtype=np.complex128)
+        plan.pair_products(system_bar, frequency_count, r, c, np.ascontiguousarray(lam),
+                           solution, weights, np.ascontiguousarray(q))
+    else:
+        system_bar = -lam[r] * solution[c] - np.conj(weights[r]) * q[c]  # (nnz, F)
 
     values_bar = np.zeros((plan.signal_base.size, frequency_count), dtype=np.complex128)
     values_bar[plan.system_slots] = system_bar  # slots are unique
@@ -549,13 +576,15 @@ def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
     ps_bar[:, plan.signal_changing_indices] = 0
     pc_bar = ps_bar.sum(axis=0, keepdims=True)
 
-    # Carrier dense solve M C = rhs.
-    lam_c = np.linalg.solve(s["carrier_matrix"].T, carrier_bar)
+    # Carrier solve M C = rhs: M_bar = -lam_c C^T, rhs_bar = lam_c (needed at written slots only).
+    if s["carrier_factors"] is not None:
+        lam_c = plan.carrier_lu.solve_nf(s["carrier_factors"], carrier_bar[:, None], "T")[:, 0]
+    else:
+        lam_c = np.linalg.solve(s["carrier_matrix"].T, carrier_bar)
     rows, cols = plan.carrier_matrix_indices
-    augmented_bar = np.empty((n, n + 1), dtype=np.complex128)
-    augmented_bar[:, :-1] = -lam_c[:, None] * carrier[None, :]
-    augmented_bar[:, -1] = lam_c
-    pc_bar += _host.apply_tape(s["carrier_tape"], augmented_bar[rows, cols][None, :], s["pc"].shape)
+    cols = np.asarray(cols) % (n + 1)  # negative indices (-1) address the right-hand side column
+    written = np.where(cols < n, -lam_c[rows] * carrier[np.minimum(cols, n - 1)], lam_c[rows])
+    pc_bar += _host.apply_tape(s["carrier_tape"], written[None, :], s["pc"].shape)
     pc_bar[:, plan.carrier_changing_indices] = 0
     p_bar += pc_bar.sum(axis=0)
 

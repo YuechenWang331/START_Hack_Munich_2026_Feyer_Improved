@@ -158,7 +158,55 @@ g0: PyBuffer_Release(&b_x);
     Py_RETURN_NONE;
 }
 
+/*
+ * pair_products(out, F, rows, cols, lam, x, w, q)
+ *   out[k] = -lam[rows[k]] * x[cols[k]] - conj(w[rows[k]]) * q[cols[k]]   (rows of F values)
+ * The reverse-pass cotangent of the signal matrix entries.
+ */
+static PyObject *pair_products(PyObject *self, PyObject *args) {
+    PyObject *o_out, *o_r, *o_c, *o_lam, *o_x, *o_w, *o_q;
+    Py_ssize_t F;
+    if (!PyArg_ParseTuple(args, "OnOOOOOO", &o_out, &F, &o_r, &o_c, &o_lam, &o_x, &o_w, &o_q)) return NULL;
+    Py_buffer b_out, b_r, b_c, b_lam, b_x, b_w, b_q;
+    if (get_buffer(o_out, &b_out, 1, 16, "out")) return NULL;
+    if (get_buffer(o_r, &b_r, 0, 8, "rows")) goto p0;
+    if (get_buffer(o_c, &b_c, 0, 8, "cols")) goto p1;
+    if (get_buffer(o_lam, &b_lam, 0, 16, "lam")) goto p2;
+    if (get_buffer(o_x, &b_x, 0, 16, "x")) goto p3;
+    if (get_buffer(o_w, &b_w, 0, 16, "w")) goto p4;
+    if (get_buffer(o_q, &b_q, 0, 16, "q")) goto p5;
+    {
+        double *out = (double *)b_out.buf;
+        const int64_t *rows = b_r.buf, *cols = b_c.buf;
+        const double *lam = b_lam.buf, *x = b_x.buf, *w = b_w.buf, *q = b_q.buf;
+        Py_ssize_t nnz = b_r.len / 8;
+        Py_BEGIN_ALLOW_THREADS
+        for (Py_ssize_t k = 0; k < nnz; k++) {
+            const double *l = lam + 2 * rows[k] * F, *xv = x + 2 * cols[k] * F;
+            const double *wv = w + 2 * rows[k] * F, *qv = q + 2 * cols[k] * F;
+            double *o = out + 2 * k * F;
+            for (Py_ssize_t f = 0; f < F; f++) {
+                double lr = l[2 * f], li = l[2 * f + 1], xr = xv[2 * f], xi = xv[2 * f + 1];
+                double wr = wv[2 * f], wi = -wv[2 * f + 1], qr = qv[2 * f], qi = qv[2 * f + 1];
+                o[2 * f] = -(lr * xr - li * xi) - (wr * qr - wi * qi);
+                o[2 * f + 1] = -(lr * xi + li * xr) - (wr * qi + wi * qr);
+            }
+        }
+        Py_END_ALLOW_THREADS
+    }
+    PyBuffer_Release(&b_q);
+p5: PyBuffer_Release(&b_w);
+p4: PyBuffer_Release(&b_x);
+p3: PyBuffer_Release(&b_lam);
+p2: PyBuffer_Release(&b_c);
+p1: PyBuffer_Release(&b_r);
+p0: PyBuffer_Release(&b_out);
+    if (PyErr_Occurred()) return NULL;
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
+    {"pair_products", pair_products, METH_VARARGS, "Signal-matrix cotangent -lam[r]*x[c] - conj(w[r])*q[c]."},
     {"factor", factor, METH_VARARGS, "In-place static-pattern LU over all frequencies."},
     {"trisolve", trisolve, METH_VARARGS, "In-place sparse triangular solve over all frequencies."},
     {NULL, NULL, 0, NULL},
