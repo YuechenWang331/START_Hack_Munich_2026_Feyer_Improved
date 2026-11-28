@@ -32,31 +32,27 @@ The top submissions had essentially **zero compilation**. Takeaways:
 
 ## Status (work in progress)
 
-Implemented so far:
+Two ways to run the same workload:
 
-- **`differometor/engine.py`**: the whole evaluation (carrier, signal, noise) and its exact reverse
-  pass in NumPy. The adjoint is written by hand and reuses the forward pass's LU factors; the
-  noise power uses the detector weights, so no covariance solve is needed. No SciPy import.
-- **`differometor/static_lu.py`**: sparse LU with a fixed pattern for all frequencies. The signal
-  matrices share one pattern (751 × 751, 2,597 non-zeros, unit diagonal), so the ordering
-  (pure-Python minimum degree) and fill are computed once per build, the numeric
-  factorisation runs vectorised over all 101 frequencies, and triangular solves are
-  level-scheduled (about 55–60 levels instead of 751 rows).
-- **`differometor/simulate.py`**: `simulate` is a `jax.custom_vjp` around one `pure_callback`
-  (forward) and one for the backward pass. `run_build_step` returns only a `PlanHandle` (no
-  array leaves) plus the optimized parameters, so `jit` has almost nothing to trace.
-  The previous implementation is kept in `differometor/legacy_simulate.py`.
+| Harness | What it imports | Checks |
+|---|---|---|
+| `benchmark.py` (official, unchanged) | JAX; `simulate` is a `custom_vjp` around one host callback | official |
+| `benchmark_fast.py` | NumPy only, no JAX, no compilation | same as official: reference tolerance, finiteness, non-zero gradient, two-step central differences |
 
-Engine checks without JIT (`tools/check_engine.py`, the same checks as the benchmarks):
+Both pass on the public grid (193 variables, max log error 5.37e-6 ≤ 1e-5) and on aLIGO
+(29 variables, 3.8e-11 ≤ 1e-6).
 
-| Setup | Max log-sensitivity error | Gradient spot check | Build + forward + backward (1 CPU, no JAX) |
-|---|---:|---|---:|
-| Public grid (193 variables) | 5.37e-6 (limit 1e-5) | `mb11.tuning` passes | ~0.17 s |
-| aLIGO (29 variables) | 3.8e-11 (limit 1e-6) | `sq1.db` passes | ~0.02 s |
+What makes it fast:
 
-A full finite-difference sweep over all 193 grid variables agrees wherever the finite difference
-itself converges. **Still to do: run the official `benchmark.py --cpus 1` and
-`benchmark_aligo.py --cpus 1` with JAX 0.9.0** (not yet possible in our development sandbox).
+- **`differometor/engine.py`**: the whole evaluation and its hand-written adjoint in NumPy. LU
+  factors are shared by the forward and reverse passes; noise power comes from the detector
+  weights (no covariance solve); component derivatives are formed only for parameters whose
+  gradient is needed, and frequency-independent components are evaluated once.
+- **`differometor/static_lu.py`**: one symbolic analysis per build (pure-Python minimum degree, fill
+  pattern, elimination program), numeric LU vectorised over all frequencies in slot-major storage,
+  level-scheduled triangular solves (~55–60 levels instead of 751 rows). No SciPy import.
+- **`differometor/plan.py`**: builds the plan with NumPy only; JAX is imported lazily everywhere,
+  so `benchmark_fast.py` never loads it.
 
 ## Plan
 

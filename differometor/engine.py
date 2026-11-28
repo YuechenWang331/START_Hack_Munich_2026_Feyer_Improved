@@ -69,6 +69,9 @@ class Plan:
         self.sum_by_column = SegmentSum(self.system_columns, self.size)
         self.noise_sum_rows = SegmentSum(self.noise_rows, self.size)
         self.noise_sum_columns = SegmentSum(self.noise_columns, self.size)
+        # Parameter columns whose gradient is ever read: optimized values and linked outputs.
+        self.needed_columns = np.unique(np.concatenate(
+            (self.opt_parameter_indices, self.indices_to_link))).astype(np.int64)
         self.carrier_rows = self.carrier_changing_values.shape[1]
         detectors = self.selection.shape[0]
         self.noise_shape = (detectors, self.frequency_count)
@@ -121,7 +124,8 @@ def forward(plan, optimized, keep=True):
     # Signal matrix values for every frequency.
     ps = _expand(pc, plan.signal_changing_indices, plan.signal_changing_values)
     real_ps = np.real(ps)
-    signal_coefficients = _host._evaluate(real_ps, plan.signal_groups, plan.signal_outputs)
+    signal_coefficients = _host._evaluate(real_ps, plan.signal_groups, plan.signal_outputs,
+                                              varying_columns=plan.signal_changing_indices)
     values0 = np.repeat(plan.signal_base[None], ps.shape[0], axis=0)
     values0[:, plan.signal_matrix_indices] = signal_coefficients
     values = values0.copy()
@@ -154,7 +158,8 @@ def forward(plan, optimized, keep=True):
                       lu.solve(factors, adjoint_rhs, "H"), "H")
 
     # Quantum noise from the detector weights (A^H w = c  =>  c^H A^-1 Q w = w^H Q w).
-    noise_coefficients = _host._evaluate(real_ps, plan.noise_groups, plan.noise_outputs)
+    noise_coefficients = _host._evaluate(real_ps, plan.noise_groups, plan.noise_outputs,
+                                             varying_columns=plan.signal_changing_indices)
     noise_values = np.repeat(plan.noise_base[None], frequency_count, axis=0)
     noise_values[:, plan.noise_matrix_indices] = noise_coefficients
     w = np.moveaxis(weights, -1, 0)  # (D, F, N)
@@ -268,10 +273,13 @@ def backward(plan, token, carrier_bar_t, signal_bar_t, noise_bar, optimized=None
         np.add.at(p_bar, plan.qhd_parameter_indices, angle_bar)
 
     # Signal and noise coefficients -> expanded signal parameter rows.
-    ps_bar = _host._evaluate(np.real(s["ps"]), plan.signal_groups, plan.signal_outputs,
-                             values0_bar[:, plan.signal_matrix_indices])
-    ps_bar += _host._evaluate(np.real(s["ps"]), plan.noise_groups, plan.noise_outputs,
-                              noise_values_bar[:, plan.noise_matrix_indices])
+    real_ps = np.real(s["ps"])
+    ps_bar = _host._evaluate(real_ps, plan.signal_groups, plan.signal_outputs,
+                             values0_bar[:, plan.signal_matrix_indices],
+                             varying_columns=plan.signal_changing_indices, needed_columns=plan.needed_columns)
+    ps_bar += _host._evaluate(real_ps, plan.noise_groups, plan.noise_outputs,
+                              noise_values_bar[:, plan.noise_matrix_indices],
+                              varying_columns=plan.signal_changing_indices, needed_columns=plan.needed_columns)
     ps_bar[:, plan.signal_changing_indices] = 0
     pc_bar = _reduce_rows(ps_bar, s["pc"].shape[0])
 
@@ -283,7 +291,7 @@ def backward(plan, token, carrier_bar_t, signal_bar_t, noise_bar, optimized=None
         augmented_bar[i, :, -1] = lam
     rows, cols = plan.carrier_matrix_indices
     pc_bar += _host._evaluate(np.real(s["pc"]), plan.carrier_groups, plan.carrier_outputs,
-                              augmented_bar[:, rows, cols])
+                              augmented_bar[:, rows, cols], needed_columns=plan.needed_columns)
     pc_bar[:, plan.carrier_changing_indices] = 0
     p_bar += pc_bar.sum(axis=0)
 

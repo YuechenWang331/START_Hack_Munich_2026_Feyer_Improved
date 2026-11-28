@@ -30,6 +30,15 @@ class SegmentSum:
 
     def __call__(self, values, axis):
         """Sum `values` (index along `axis`) into an array of length `size` along `axis`."""
+        if axis == 0:
+            if values.shape[0] == 0:
+                return np.zeros((self.size,) + values.shape[1:], dtype=values.dtype)
+            sums = np.add.reduceat(values[self.order], self.starts, axis=0)
+            if self.identity:
+                return sums
+            out = np.zeros((self.size,) + values.shape[1:], dtype=values.dtype)
+            out[self.targets] = sums
+            return out
         values = np.moveaxis(values, axis, -1)
         shape = values.shape[:-1] + (self.size,)
         if values.shape[-1] == 0:
@@ -128,31 +137,33 @@ class StaticLU:
         }
 
     def factor(self, values):
-        """values: (F, nnz) in the input (rows, columns) order. Returns packed factors (F, slots)."""
-        data = np.zeros((values.shape[0], self.slots), dtype=np.complex128)
-        data[:, self.input_slots] = values
+        """values: (F, nnz) in the input (rows, columns) order. Returns packed factors (slots, F).
+
+        Storage is slot-major, so every gather below reads contiguous rows of F numbers.
+        """
+        data = np.zeros((self.slots, values.shape[0]), dtype=np.complex128)
+        data[self.input_slots] = values.T
         for k, l_slots, target, source_l, source_u in self.program:
-            data[:, l_slots] /= data[:, k:k + 1]
+            data[l_slots] /= data[k]
             if target is not None:
-                data[:, target] -= data[:, source_l] * data[:, source_u]
+                data[target] -= data[source_l] * data[source_u]
         return data
 
     def solve(self, data, rhs, trans="N"):
         """Solve op(A) x = rhs for every frequency. rhs: (F, N) or (F, N, D) in original order."""
-        extra = rhs.ndim == 3
-        b = rhs[:, self.old] if not extra else rhs[:, self.old, :]
-        diag = data[:, :self.size]
+        b = np.moveaxis(rhs, 0, 1)[self.old]  # (N, F[, D]) in pivot order
+        diag = data[:self.size]
         if trans == "N":
             y = _triangular(data, b, self.sched["L"], None)
             x = _triangular(data, y, self.sched["U"], diag)
         else:
             if trans == "H":
                 data = np.conj(data)
-                diag = np.conj(diag)
+                diag = data[:self.size]
             # (LU)^T = U^T L^T: lower solve with U^T, then upper solve with L^T.
             y = _triangular(data, b, self.sched["Ut"], diag)
             x = _triangular(data, y, self.sched["Lt"], None)
-        return x[:, self.new] if not extra else x[:, self.new, :]
+        return np.moveaxis(x[self.new], 0, 1)
 
 
 def minimum_degree_order(rows, columns, size):
@@ -223,15 +234,15 @@ def _schedule(rows, cols, slots, size, ascending):
 
 
 def _triangular(data, b, schedule, diag):
-    """Level-scheduled triangular solve, vectorised over frequencies (and RHS columns)."""
-    x = b.astype(np.complex128, copy=True)
+    """Level-scheduled triangular solve on (N, F[, D]) arrays, vectorised over F (and D)."""
+    x = np.array(b, dtype=np.complex128)
     extra = x.ndim == 3
     for members, segments, dep_cols, dep_slots in schedule:
         if dep_cols.size:
-            coeff = data[:, dep_slots]
-            terms = coeff[..., None] * x[:, dep_cols] if extra else coeff * x[:, dep_cols]
-            x[:, members] -= segments(terms, axis=1)
+            coeff = data[dep_slots]
+            terms = coeff[..., None] * x[dep_cols] if extra else coeff * x[dep_cols]
+            x[members] -= segments(terms, axis=0)
         if diag is not None:
-            d = diag[:, members]
-            x[:, members] /= d[..., None] if extra else d
+            d = diag[members]
+            x[members] /= d[..., None] if extra else d
     return x

@@ -141,7 +141,19 @@ def _numpy_component_functions():
 _FUNCTIONS = _numpy_component_functions()
 
 
-def _evaluate(parameters, groups, output_indices, cotangent=None):
+def _evaluate(parameters, groups, output_indices, cotangent=None, varying_columns=None,
+              needed_columns=None):
+    """
+    Evaluate every component group over all parameter rows (or its reverse pass).
+
+    `varying_columns`: parameter columns that differ between rows (e.g. the frequency). A group
+    whose inputs avoid them gives the same output on every row, so it is evaluated once and
+    broadcast; in the reverse pass its cotangents are summed over the rows first and the
+    gradient is added to row 0 (callers sum the rows).
+
+    `needed_columns`: in the reverse pass, only derivatives with respect to these parameter
+    columns are formed (others are never read by the caller); groups without any are skipped.
+    """
     parameters = np.asarray(parameters)
     output_rows, output_columns = map(np.asarray, output_indices)
     batch_size = parameters.shape[0]
@@ -150,7 +162,8 @@ def _evaluate(parameters, groups, output_indices, cotangent=None):
     else:
         cotangent = np.asarray(cotangent)
         gradient = np.zeros_like(parameters)
-        batch_rows = np.arange(batch_size)[:, None, None]
+    varying = None if varying_columns is None else np.asarray(varying_columns)
+    needed = None if needed_columns is None else np.asarray(needed_columns)
 
     start = 0
     for function, indices in zip(_FUNCTIONS, groups):
@@ -161,29 +174,46 @@ def _evaluate(parameters, groups, output_indices, cotangent=None):
         selected = (output_rows >= start) & (output_rows < start + count)
         local_rows = output_rows[selected] - start
         local_columns = output_columns[selected]
-        inputs = parameters[:, indices]
+        constant = batch_size > 1 and varying is not None and not np.isin(indices, varying).any()
+        rows_in = 1 if constant else batch_size
+        inputs = parameters[:rows_in, indices]
         if cotangent is None:
             outputs = function(tuple(np.moveaxis(inputs, -1, 0)))
-            values = np.stack([np.broadcast_to(x, (batch_size, count)) for x in outputs], axis=-1)
+            values = np.stack([np.broadcast_to(x, (rows_in, count)) for x in outputs], axis=-1)
             coefficients[:, selected] = values[:, local_rows, local_columns]
         else:
-            basis = np.eye(width)[:, :, None, None]
-            dual_inputs = [_Dual(inputs[..., col], basis[:, col]) for col in range(width)]
+            if needed is None:
+                active = list(range(width))
+            else:
+                active = [col for col in range(width) if np.isin(indices[:, col], needed).any()]
+                if not active:
+                    start += count
+                    continue
+            group_cotangent = cotangent[:, selected]
+            if constant:
+                group_cotangent = group_cotangent.sum(axis=0, keepdims=True)
+            n_active = len(active)
+            basis = np.eye(n_active)[:, :, None, None]
+            dual_inputs = [inputs[..., col] for col in range(width)]
+            for slot, col in enumerate(active):
+                dual_inputs[col] = _Dual(inputs[..., col], basis[:, slot])
             outputs = function(dual_inputs)
+            columns_used = indices[:, active]  # (count, n_active) parameter columns
             for column, output in enumerate(outputs):
                 if not isinstance(output, _Dual):
                     continue
                 writes = local_columns == column
                 rows = local_rows[writes]
-                direction = np.broadcast_to(output.derivative, (width, batch_size, count))
+                direction = np.broadcast_to(output.derivative, (n_active, rows_in, count))
                 partial = np.moveaxis(direction[:, :, rows], 0, -1)
                 # The input is real and JAX complex cotangents are bilinear. Outputs can be
                 # written to several matrix slots and parameters are shared, so accumulate
                 # straight into the parameter gradient with one bincount.
-                contributions = np.real(cotangent[:, selected][:, writes, None] * partial)
-                flat = (np.arange(batch_size)[:, None, None] * gradient.shape[1] + indices[rows][None]).ravel()
-                gradient += np.bincount(flat, weights=contributions.ravel(),
-                                        minlength=gradient.size).reshape(gradient.shape)
+                contributions = np.real(group_cotangent[:, writes, None] * partial)
+                flat = (np.arange(rows_in)[:, None, None] * gradient.shape[1] + columns_used[rows][None]).ravel()
+                gradient[:rows_in] += np.bincount(flat, weights=contributions.ravel(),
+                                                  minlength=rows_in * gradient.shape[1]
+                                                  ).reshape(rows_in, gradient.shape[1])
         start += count
     return coefficients if cotangent is None else gradient
 
