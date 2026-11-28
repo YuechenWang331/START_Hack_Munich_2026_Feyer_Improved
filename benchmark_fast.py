@@ -42,13 +42,56 @@ for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUM
     if not os.environ[_name]:
         del os.environ[_name]
 
+# Start-up measures (idea from team ALT CONTROL ELITE's benchmark_native.py); `--plain` turns
+# them off. Each removes work this run never uses; none moves work out of the timed region.
+#   1. No garbage collection while modules are imported (they create no garbage worth a pass).
+#   2. NumPy's docstring modules are not run: they only attach help texts.
+#   3. numpy.linalg is loaded on first use: `import numpy` binds four of its functions
+#      (matrix_power, eigvals, inv, lstsq) and calls none of them.
+PLAIN = "--plain" in sys.argv
+if not PLAIN:
+    import gc
+    import types
+
+    gc.disable()
+    for _doc_module in ("numpy._core._add_newdocs", "numpy._core._add_newdocs_scalars"):
+        sys.modules[_doc_module] = types.ModuleType(_doc_module)
+
+    class _LinalgOnUse(types.ModuleType):
+        """Stands in for numpy.linalg while NumPy is imported; loads it when it is used."""
+
+        def _load(self):
+            import importlib
+
+            if sys.modules.get("numpy.linalg") is self:
+                del sys.modules["numpy.linalg"]
+            return importlib.import_module("numpy.linalg")
+
+        def __getattr__(self, name):
+            if name.startswith("__"):
+                raise AttributeError(name)
+            if name in ("matrix_power", "eigvals", "inv", "lstsq"):
+                def on_use(*args, _name=name, **kwargs):
+                    return getattr(self._load(), _name)(*args, **kwargs)
+                on_use.__name__ = name
+                return on_use
+            return getattr(self._load(), name)
+
+    sys.modules["numpy.linalg"] = _LinalgOnUse("numpy.linalg")
+
 import json
 import numpy as np
+
+if not PLAIN:
+    if isinstance(sys.modules.get("numpy.linalg"), _LinalgOnUse):
+        del sys.modules["numpy.linalg"]  # NumPy's own lazy attribute loads it from here on
 from differometor import engine
 from differometor.components import EPSILON_0C
 from differometor.plan import build_plan
 from differometor.setups import Setup, constrain_inter_grid_cell_spaces
 
+if not PLAIN:
+    gc.enable()
 IMPORT_SECONDS = perf_counter() - IMPORT_START
 PROPERTIES = ["reflectivity", "tuning", "db", "angle", "power", "mass", "length"]
 FIXTURE_SHA256 = "ff4ba353a2a03cdce7f3e61bad729c2e00888d842c28ba9cf699f95afb87e138"
@@ -184,6 +227,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpus", type=int)
     parser.add_argument("--setup", choices=("grid", "aligo"), default="grid")
+    parser.add_argument("--plain", action="store_true", help="turn the start-up measures off")
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--output", default="benchmark-fast.json")
     parser.add_argument("--plot")
