@@ -1,104 +1,128 @@
 # Feyer: Faster Physics — Improved
 
-A second attempt at the Feyer **"Faster Physics"** case (START Hack Munich 2026):
-make [Differometor](https://github.com/artificial-scientist-lab/Differometor) as fast as possible
-for a **complete first-run evaluation** without changing the physics.
+Team **Silly Entropy**'s second attempt at the Feyer **"Faster Physics"** case (START Hack Munich 2026):
+make [Differometor](https://github.com/artificial-scientist-lab/Differometor)'s complete first run
+(imports, build, compile, forward, sensitivity, gradient) as fast as possible **without changing the physics**.
 
-This repository starts from the unmodified official challenge repository
-([feyerlabs/start-hack-munich-2026](https://github.com/feyerlabs/start-hack-munich-2026)).
-The challenge brief is kept in [CHALLENGE.md](CHALLENGE.md); the upstream simulator README is in
-[README.upstream.md](README.upstream.md).
+| | Complete first run | Without imports |
+|---|---:|---:|
+| Feyer baseline (Xeon 8468, 1 core) | 44.2 s | 41.6 s |
+| Our first submission (judged, Xeon) | 3.51 s | — |
+| Now, official `benchmark.py` (Apple M4) | 0.57 s | ≈ 0.20 s |
+| Now, NumPy harness `benchmark_fast.py` (Apple M4) | 0.108 s | **≈ 0.058 s** |
+
+All runs print `PASS`: all 101 frequencies, all 193 variables, float64, max |Δ ln sensitivity| 5.4e-6
+(limit 1e-5), gradient checked against finite differences. M4 numbers are the second run of a fresh
+process; machines differ, so compare with the baseline as orders of magnitude.
+
+**Presentation:** [presentation/Faster-Physics-EN.pdf](presentation/Faster-Physics-EN.pdf) (29 slides) ·
+[HTML version](presentation/Faster-Physics-EN.html) (open in a browser) ·
+[speaker notes](presentation/speaker-notes-EN.md)
+
+---
+
+## Test it yourself (for teammates)
+
+### 1. Get the code
+
+If the repository is private, ask Yuechen to add you under **Settings → Collaborators** first.
+
+```bash
+git clone https://github.com/YuechenWang331/START_Hack_Munich_2026_Feyer_Improved.git
+cd START_Hack_Munich_2026_Feyer_Improved
+```
+
+### 2. Install (macOS / Linux / WSL2, Python 3.11 or newer)
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip install -e .          # also compiles the C kernel (differometor/_lu_kernel.c)
+python -c "import differometor.static_lu as S; print('C kernel:', S._kernel is not None)"
+```
+
+`C kernel: False` is fine (for example on Windows without a C compiler): the same algorithm then
+runs in NumPy, with the same results, just slower.
+
+### 3. Run everything with one command
+
+```bash
+bash tools/run_benchmarks.sh
+```
+
+It pulls the latest code, reinstalls, and writes everything to **`bench-results.txt`**:
+
+| Section in `bench-results.txt` | What it runs |
+|---|---|
+| `grid run 1/2` | Feyer's official `benchmark.py` on the public grid (imports and compiles JAX) |
+| `fast harness ... run 1/2/3` | `benchmark_fast.py`: same engine, inputs and checks, no JAX |
+| `fast harness aLIGO` | the same on the aLIGO setup |
+| `fast routes vs entry-wise route` | `tools/check_paths.py`: new vs old code route on 8 setups |
+| `aligo` | Feyer's official `benchmark_aligo.py` |
+
+### 4. What to look for
+
+- Every section says **`PASS`**, with `max log error` below `1e-5`.
+- `check_paths` ends with `worst relative difference: … PASS` (expect around 1e-13).
+- Use the **second** run's times: the first run of a fresh checkout also writes Python caches.
+- When you share numbers, say which machine they come from.
+
+### Single runs
+
+```bash
+python benchmark_fast.py                    # NumPy harness, public grid
+python benchmark_fast.py --setup aligo      # NumPy harness, aLIGO
+python benchmark.py --repeats 3             # official harness (needs JAX; add --cpus 1 on Linux)
+python benchmark_aligo.py --repeats 3       # official harness, aLIGO
+python tools/check_paths.py                 # new vs old engine route, 8 setups
+```
+
+---
+
+## What we changed
+
+| # | Phase | Change | Baseline → now |
+|---|---|---|---|
+| 1 | Compile | The whole evaluation runs in NumPy + C behind one `pure_callback` with a hand-written `custom_vjp`; light XLA settings for the tiny remaining programs | 22.92 s → 0 s (NumPy harness), 87 ms (official harness) |
+| 2 | Forward | Sparse LU with one symbolic analysis per build (minimum-degree order, fill, elimination program); the numeric LU for all 101 frequencies runs in one C loop | 13.29 s → 18 ms |
+| 3 | Gradient | Hand-written adjoint that reuses the forward LU factors; λ = α·conj(w) when it holds; component derivatives recorded with dual numbers during the forward pass | 4.34 s → 10 ms |
+| 4 | Build | No JAX or SciPy in the build, symbolic analysis in C (27 → 1.4 ms), no `np.unique` (it loads `numpy.ma`) | 1.05 s → 30 ms |
+| 5 | Forward + gradient | Direct slot gather: a source table built once maps component outputs straight to matrix slots, instead of building and copying a 4.3 MB table per pass | sandbox: 82 → 70 ms per first run |
+
+The physics is untouched: same component laws, same linear system (I − S)·a = b, same noise model, float64.
+
+### Where things live
+
+| File | What it does |
+|---|---|
+| `differometor/engine.py` | forward pass and hand-written adjoint in NumPy; `_SignalGather` (change 5) |
+| `differometor/static_lu.py` | static-pattern sparse LU: symbolic analysis, factor, triangular solves |
+| `differometor/_lu_kernel.c` | C kernel: `analyze`, `factor`, `trisolve`, `pair_products` |
+| `differometor/host_components.py` | component laws with dual numbers and the derivative tape |
+| `differometor/plan.py` | JAX-free build of the plan |
+| `differometor/simulate.py`, `detectors.py` | JAX wrappers (`pure_callback` + `custom_vjp`) for the official harness |
+| `benchmark_fast.py` | NumPy-only harness with the same phases and checks as `benchmark.py` |
+| `tools/` | `run_benchmarks.sh`, `check_paths.py`, `check_variants.py`, profiling helpers |
+| `presentation/` | the English deck (PDF, HTML) and speaker notes |
 
 ## Lessons from the first attempt
 
-Our first submission ([START_Hack_Munich_2026_Feyer_Faster_Physics](https://github.com/YuechenWang331/START_Hack_Munich_2026_Feyer_Faster_Physics))
-measured 1.5 s on an Apple M4 with our own fused benchmark, but **3.5 s on the judges' machine**
-(Xeon Platinum 8468, one logical CPU, official staged `benchmark.py`, different optical setup):
+Our first submission ([repository](https://github.com/YuechenWang331/START_Hack_Munich_2026_Feyer_Faster_Physics))
+took 3.51 s on the judges' Xeon: about 0.5 s setup, 2.2 s compilation and 0.8 s calculation. The leading
+entries showed no compilation at all. Glue code left in JAX still had to be traced and compiled, the
+backward pass refactorised every matrix, and component derivatives were rebuilt as Python objects.
 
-| Phase | Judged time |
-|---|---:|
-| Setup (imports, build) | ~0.5 s |
-| Compilation (3 separate jit stages) | ~2.2 s |
-| Calculation | ~0.8 s |
+## Open questions
 
-The top submissions had essentially **zero compilation**. Takeaways:
+- Whether Feyer accepts a JAX-free harness, and whether the leaderboard's setup time excludes imports.
+- Timings on a single Xeon-like core, for a fair comparison with the leaderboard.
 
-1. Only the **official, unmodified `benchmark.py --cpus 1`** counts. Our fused benchmark hid the cost
-   of compiling forward, sensitivity and gradient separately.
-2. Glue code left in JAX (`vmap`, scatters, `segment_sum`, `lax.switch`, the custom-VJP graph)
-   still costs seconds of tracing and XLA compilation on a single Xeon core.
-3. The backward pass re-factorised every sparse LU, doubling the expensive work.
-4. Per-call `_Dual` objects for component derivatives were slow in Python.
+## Background
 
-## Status (work in progress)
-
-Official, unchanged `benchmark.py` (Apple M4, second run of a fresh process, no `--cpus` on macOS):
-
-| Phase (public grid) | Previous submission | Now |
-|---|---:|---:|
-| Imports (mostly `import jax`) | — | ~0.35 s |
-| Build (incl. the benchmark's own `jnp.asarray` calls) | — | 0.10 s |
-| Trace/lower + compile, all three stages | — | 0.09 s |
-| Forward | — | 0.021 s |
-| Gradient | — | 0.029 s |
-| **Complete first-run total** | 1.31 s (same machine, earlier JAX version) | **0.60 s** |
-
-aLIGO: 0.51 s first run, 6 ms warm. Both setups print `PASS`. The NumPy-only harness
-`benchmark_fast.py` (same workload and checks, no JAX) takes ~0.19 s on the same machine.
-
-What makes it fast:
-
-- **`differometor/engine.py`**: the whole evaluation and its hand-written adjoint in NumPy. LU
-  factors are shared by the forward and reverse passes; noise power comes from the detector
-  weights (no covariance solve); component derivatives are formed only for parameters whose
-  gradient is needed, and frequency-independent components are evaluated once.
-- **`differometor/static_lu.py`**: one symbolic analysis per build (pure-Python minimum degree, fill
-  pattern, elimination program), numeric LU vectorised over all frequencies in slot-major storage,
-  level-scheduled triangular solves (~55–60 levels instead of 751 rows). No SciPy import.
-- **`differometor/_lu_kernel.c`** (optional, built by `pip install -e .`): the LU and the four
-  triangular solves in C, one pivot sequence for all frequencies, frequency loop innermost.
-- **`differometor/detectors.py`**: the readout detectors are single host callbacks with
-  hand-written VJPs, so the sensitivity and gradient programs stay tiny.
-- **`differometor/__init__.py`** lowers XLA's backend optimisation level for these tiny programs
-  (opt out with `DIFFEROMETOR_KEEP_XLA_FLAGS=1`).
-- **`differometor/plan.py`**: builds the plan with NumPy only; JAX is imported lazily everywhere,
-  so `benchmark_fast.py` never loads it.
-
-## Plan
-
-Each step must keep `PASS` on both `benchmark.py` and `benchmark_aligo.py` (the final setup differs
-from the public one, so nothing may be specialised to the public fixture).
-
-1. **Baseline**: measure the official code and the first attempt with the official harness.
-2. **One operator for `simulate`**: the whole carrier / signal / noise computation runs in NumPy/SciPy
-   inside a single `jax.pure_callback`, wrapped in `jax.custom_vjp`. JAX sees two custom calls
-   (forward and backward), so lowering and compilation take milliseconds.
-3. **Reuse LU factors**: the forward pass returns a small token; the backward pass uses it to
-   reuse the same evaluation's sparse LU factors (A x = b, Aᴴ w = c, and the adjoint Aᵀ solves).
-   Factors are freed after use and recomputed on every evaluation — nothing is cached across calls.
-4. **Analytic adjoint gradients**: build a sparse parameter → matrix-entry Jacobian once at build
-   time; the gradient becomes vectorised multiply-adds instead of dual numbers.
-5. **NumPy-only build and lazy imports**: no `jax.numpy` during setup; SciPy submodules load on use.
-6. *(Stretch)* **Shared symbolic factorisation** across all 101 frequencies (identical sparsity),
-   with the numeric elimination vectorised over the frequency axis.
-
-## Correctness requirements (unchanged)
-
-- Full setup, all 101 frequencies, all 193 design variables, double precision.
-- Positive sensitivities with `abs(log(sensitivity) - log(reference)) <= 1e-5` at every frequency.
-- Carrier, signal, noise, sensitivity, powers, loss and gradient finite; gradient not identically zero.
-- Gradient passes the finite-difference sanity check.
-
-## Reproduce
-
-Python 3.12 on Linux/WSL2:
-
-```bash
-python3.12 -m venv .venv && source .venv/bin/activate
-python -m pip install -r requirements.txt && python -m pip install -e .
-python benchmark.py --cpus 1 --repeats 3 --output benchmark-check.json
-python benchmark_aligo.py --cpus 1 --repeats 3 --output benchmark-aligo-check.json
-```
+The challenge brief is in [CHALLENGE.md](CHALLENGE.md); the upstream simulator README is in
+[README.upstream.md](README.upstream.md). This repository started from the unmodified official challenge
+repository ([feyerlabs/start-hack-munich-2026](https://github.com/feyerlabs/start-hack-munich-2026)).
 
 ## License
 
