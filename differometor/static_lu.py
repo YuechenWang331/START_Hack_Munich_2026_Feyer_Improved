@@ -220,6 +220,22 @@ class StaticLU:
                 data[target] -= data[source_l] * data[source_u]
         return data
 
+    def factor_entries(self, values_ef):
+        """Like `factor`, for values already stored entry-major: (nnz, F)."""
+        data = np.zeros((self.slots, values_ef.shape[1]), dtype=np.complex128)
+        data[self.input_slots] = values_ef
+        if _kernel is not None:
+            _kernel.factor(data, values_ef.shape[1], *self.kernel_program)
+            return data
+        return self.factor(values_ef.T)
+
+    def solve_nf(self, data, rhs_nf, trans="N"):
+        """Solve op(A) x = rhs for rhs stored node-major (N, F); returns (N, F)."""
+        if _kernel is not None:
+            b = np.ascontiguousarray(rhs_nf[self.old], dtype=np.complex128)
+            return _kernel_solve_2d(self, data, b, trans)[self.new]
+        return self.solve(data, rhs_nf.T, trans).T
+
     def _solve_kernel(self, data, rhs, trans):
         if rhs.ndim == 2:
             b = np.ascontiguousarray(rhs.T[self.old], dtype=np.complex128)  # (N, F)

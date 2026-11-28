@@ -22,6 +22,7 @@ from differometor import host_components as _host
 _NOISE_SCALE = 2 * UNIT_VACUUM * H_PLANCK * F0 * 0.25
 _MAX_PENDING = 8  # forward passes whose backward pass never runs (e.g. loss-only validation)
 
+FAST_PATH = True  # set False to force the general (frequency-major) implementation
 _tokens = count(1)
 _pending = {}
 
@@ -86,6 +87,9 @@ class Plan:
         self.output_noise_shape = tuple(d for d in self.noise_shape if d != 1)
         from differometor.static_lu import StaticLU
         self.static_lu = StaticLU(self.system_rows, self.system_columns, self.size)
+        # Entry-major fast path: one detector and one carrier row (the common case).
+        self.fast_path = detectors == 1 and self.carrier_rows == 1 and FAST_PATH
+        self.conjugate_entries = np.flatnonzero(self.signal_conjugate)
 
 
 def _expand(rows, indices, values):
@@ -112,6 +116,13 @@ def _host_function(function):
 
 def forward(plan, optimized, keep=True):
     """Run one evaluation. Returns (carrier.T, signal.T, noise, token)."""
+    if plan.fast_path:
+        return _forward_fast(plan, optimized, keep)
+    return _forward_general(plan, optimized, keep)
+
+
+def _forward_general(plan, optimized, keep=True):
+    """Any number of detectors and carrier sweep rows (frequency-major arrays)."""
     optimized = np.asarray(optimized, dtype=np.float64).reshape(-1)
     p = plan.parameters.copy()
     p[0, plan.opt_parameter_indices] = optimized[plan.opt_value_indices]
@@ -243,6 +254,12 @@ def backward(plan, token, carrier_bar_t, signal_bar_t, noise_bar, optimized=None
         if optimized is None:
             raise KeyError("forward state for this backward pass is not available")
         s = _pending.pop(forward(plan, optimized, keep=True)[3])
+    if s.get("fast"):
+        return _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar)
+    return _backward_general(plan, s, carrier_bar_t, signal_bar_t, noise_bar)
+
+
+def _backward_general(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
     carrier, solution, weights, noise = s["carrier"], s["solution"], s["weights"], s["noise"]
     frequency_count = solution.shape[0]
     n = plan.carrier_size
@@ -376,3 +393,177 @@ def _add_rows(target, picks, contributions):
 
 def release(token):
     _pending.pop(int(token), None)
+
+
+# ---------------------------------------------------------------------------------------------
+# Entry-major fast path (one detector, one carrier row). Signal-system arrays are stored as
+# (entries, F) or (nodes, F), the layout of the LU kernel, so gathers read contiguous rows and
+# no transposes are needed between the assembly, the solves and the reverse pass.
+# ---------------------------------------------------------------------------------------------
+
+def _prepare_parameters(plan, optimized):
+    optimized = np.asarray(optimized, dtype=np.float64).reshape(-1)
+    p = plan.parameters.copy()
+    p[0, plan.opt_parameter_indices] = optimized[plan.opt_value_indices]
+    pre_link = p[0, plan.linked_indices].copy()
+    p[0, plan.indices_to_link] = [complex(f(x)) for f, x in zip(_linking(plan), pre_link)]
+    phases = np.exp(1j * np.radians(np.real(p[0, plan.qhd_parameter_indices])))
+    return optimized, p, pre_link, phases
+
+
+def _forward_fast(plan, optimized, keep):
+    optimized, p, pre_link, phases = _prepare_parameters(plan, optimized)
+    evaluate = _host.evaluate_with_tape if keep else None
+
+    def components(rows, groups, outputs, varying=None):
+        if keep:
+            return evaluate(rows, groups, outputs, varying_columns=varying, needed_columns=plan.needed_columns)
+        return _host._evaluate(rows, groups, outputs, varying_columns=varying), None
+
+    # Carrier (one row): dense solve.
+    pc = _expand(p, plan.carrier_changing_indices, plan.carrier_changing_values)
+    carrier_coefficients, carrier_tape = components(np.real(pc), plan.carrier_groups, plan.carrier_outputs)
+    augmented = plan.carrier_matrix.copy()
+    rows, cols = plan.carrier_matrix_indices
+    augmented[rows, cols] = carrier_coefficients[0]
+    carrier_matrix = augmented[:, :-1]
+    carrier = np.linalg.solve(carrier_matrix, augmented[:, -1])  # (CN,)
+
+    # Signal matrix values, entry-major (E, F).
+    ps = _expand(pc, plan.signal_changing_indices, plan.signal_changing_values)
+    real_ps = np.real(ps)
+    frequency_count = ps.shape[0]
+    signal_coefficients, signal_tape = components(real_ps, plan.signal_groups, plan.signal_outputs,
+                                                  plan.signal_changing_indices)
+    values0 = np.repeat(plan.signal_base[:, None], frequency_count, axis=1)
+    values0[plan.signal_matrix_indices] = signal_coefficients.T
+    placing, picks = plan.signal_carrier_placing, plan.signal_carrier_indices
+    values = values0.copy()
+    values[placing] = -values0[placing] * carrier[picks][:, None]
+    conj_rows = plan.conjugate_entries
+    values[conj_rows] = np.conj(values[conj_rows])
+    system_values = values[plan.system_slots]  # (nnz, F)
+    rhs = np.zeros((plan.size, frequency_count), dtype=np.complex128)
+    rhs[plan.rhs_rows] = values[plan.rhs_slots]
+
+    # Detector selection (with homodyne phases) weighted by the carrier: c (N,).
+    selection = plan.selection.copy()
+    if plan.qhd_placing.size:
+        d, r, c = plan.qhd_placing.T
+        selection[d, r, c] *= phases
+    s = selection[0, 0]
+    n = plan.carrier_size
+    c_vec = np.concatenate((s[:n] * carrier, np.conj(s[n:2 * n] * carrier), s[2 * n:]))
+    c_mat = np.repeat(c_vec[:, None], frequency_count, axis=1)
+
+    lu = plan.static_lu
+    factors = lu.factor_entries(system_values)
+    solution = lu.solve_nf(factors, rhs, "N")       # (N, F)
+    weights = lu.solve_nf(factors, c_mat, "H")      # (N, F)
+
+    # Quantum noise: w^H Q w.
+    noise_coefficients, noise_tape = components(real_ps, plan.noise_groups, plan.noise_outputs,
+                                                plan.signal_changing_indices)
+    noise_values = np.repeat(plan.noise_base[:, None], frequency_count, axis=1)  # (En, F)
+    noise_values[plan.noise_matrix_indices] = noise_coefficients.T
+    qw = plan.noise_sum_rows(noise_values * weights[plan.noise_columns], axis=0)  # (N, F)
+    power = np.sum(np.real(np.conj(weights) * qw), axis=0)  # (F,)
+    noise = np.sqrt(power * _NOISE_SCALE)
+
+    carrier_out = carrier[:, None]
+    if not keep:
+        return carrier_out, solution, noise, 0
+    token = next(_tokens)
+    _pending[token] = dict(
+        fast=True, p=p, pre_link=pre_link, phases=phases, pc=pc, ps=ps, carrier=carrier,
+        carrier_matrix=carrier_matrix, values0=values0, selection=selection, c_vec=c_vec,
+        solution=solution, weights=weights, factors=factors, system_values=system_values,
+        noise_values=noise_values, qw=qw, noise=noise, opt_count=optimized.size,
+        carrier_tape=carrier_tape, signal_tape=signal_tape, noise_tape=noise_tape)
+    while len(_pending) > _MAX_PENDING:
+        _pending.pop(next(iter(_pending)))
+    return carrier_out, solution, noise, token
+
+
+def _backward_fast(plan, s, carrier_bar_t, signal_bar_t, noise_bar):
+    carrier, solution, weights, noise = s["carrier"], s["solution"], s["weights"], s["noise"]
+    frequency_count = solution.shape[1]
+    n = plan.carrier_size
+    lu, factors = plan.static_lu, s["factors"]
+
+    # Noise = sqrt(K * Re(w^H Q w)).
+    noise_bar = np.asarray(noise_bar, dtype=np.float64).reshape(-1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        power_bar = np.where(noise > 0, noise_bar * _NOISE_SCALE / (2 * noise), 0.0)  # (F,)
+    nr, nc = plan.noise_rows, plan.noise_columns
+    noise_values_bar = power_bar * np.conj(weights[nr]) * weights[nc]  # (En, F)
+    qt_conj_w = plan.noise_sum_columns(s["noise_values"] * np.conj(weights[nr]), axis=0)
+    weights_bar = power_bar * (np.conj(s["qw"]) + qt_conj_w)  # (N, F)
+
+    # Signal adjoints, reusing the forward factors (and the weights when possible).
+    solution_bar = np.asarray(signal_bar_t, dtype=np.complex128)  # (N, F)
+    c_vec = s["c_vec"]
+    lam = None
+    norm = np.sum(np.abs(c_vec) ** 2)
+    if norm > 0:
+        alpha = (c_vec @ solution_bar) / norm  # (F,)
+        residual = solution_bar - np.conj(c_vec)[:, None] * alpha
+        scale = np.sqrt(np.sum(np.abs(solution_bar) ** 2, axis=0))
+        if np.all(np.sqrt(np.sum(np.abs(residual) ** 2, axis=0)) <= 1e-13 * np.maximum(scale, 1e-300)):
+            lam = np.conj(weights) * alpha
+    if lam is None:
+        lam = lu.solve_nf(factors, solution_bar, "T")
+    q = lu.solve_nf(factors, np.conj(weights_bar), "N")
+    r, c = plan.system_rows, plan.system_columns
+    system_bar = -lam[r] * solution[c] - np.conj(weights[r]) * q[c]  # (nnz, F)
+
+    values_bar = np.zeros((plan.signal_base.size, frequency_count), dtype=np.complex128)
+    values_bar[plan.system_slots] = system_bar  # slots are unique
+    values_bar[plan.rhs_slots] += lam[plan.rhs_rows]
+    conj_rows = plan.conjugate_entries
+    values_bar[conj_rows] = np.conj(values_bar[conj_rows])
+
+    carrier_bar = np.asarray(carrier_bar_t, dtype=np.complex128).reshape(-1).copy()  # (CN,)
+    placing, picks = plan.signal_carrier_placing, plan.signal_carrier_indices
+    values0_bar = values_bar
+    from_signal = -np.sum(values_bar[placing] * s["values0"][placing], axis=1)
+    values0_bar[placing] = -values_bar[placing] * carrier[picks][:, None]
+    np.add.at(carrier_bar, picks, from_signal)
+
+    # Detector selection c = [s1*C, conj(s2*C), s3]; its cotangent is conj(q) summed over F.
+    selection = s["selection"][0, 0]
+    c_bar = np.sum(np.conj(q), axis=1)  # (N,)
+    carrier_bar += c_bar[:n] * selection[:n] + np.conj(c_bar[n:2 * n]) * selection[n:2 * n]
+
+    p_bar = np.zeros(s["p"].shape[1], dtype=np.float64)
+    if plan.qhd_placing.size:
+        selection_bar = np.concatenate((c_bar[:n] * carrier, np.conj(c_bar[n:2 * n]) * carrier, c_bar[2 * n:]))
+        d, rr, cc = plan.qhd_placing.T
+        phase_bar = selection_bar[cc] * (s["selection"][d, rr, cc] / s["phases"])
+        angle_bar = np.real(phase_bar * 1j * s["phases"]) * (np.pi / 180)
+        np.add.at(p_bar, plan.qhd_parameter_indices, angle_bar)
+
+    ps_shape = s["ps"].shape
+    ps_bar = _host.apply_tape(s["signal_tape"], values0_bar[plan.signal_matrix_indices].T, ps_shape)
+    ps_bar += _host.apply_tape(s["noise_tape"], noise_values_bar[plan.noise_matrix_indices].T, ps_shape)
+    ps_bar[:, plan.signal_changing_indices] = 0
+    pc_bar = ps_bar.sum(axis=0, keepdims=True)
+
+    # Carrier dense solve M C = rhs.
+    lam_c = np.linalg.solve(s["carrier_matrix"].T, carrier_bar)
+    rows, cols = plan.carrier_matrix_indices
+    augmented_bar = np.empty((n, n + 1), dtype=np.complex128)
+    augmented_bar[:, :-1] = -lam_c[:, None] * carrier[None, :]
+    augmented_bar[:, -1] = lam_c
+    pc_bar += _host.apply_tape(s["carrier_tape"], augmented_bar[rows, cols][None, :], s["pc"].shape)
+    pc_bar[:, plan.carrier_changing_indices] = 0
+    p_bar += pc_bar.sum(axis=0)
+
+    for f, i_in, i_out, x in zip(_linking(plan), plan.linked_indices, plan.indices_to_link, s["pre_link"]):
+        g = p_bar[i_out]
+        p_bar[i_out] = 0.0
+        h = 1e-6 * max(1.0, abs(x))
+        p_bar[i_in] += g * np.real((complex(f(x + h)) - complex(f(x - h))) / (2 * h))
+    gradient = np.zeros(s["opt_count"])
+    np.add.at(gradient, plan.opt_value_indices, p_bar[plan.opt_parameter_indices])
+    return gradient
