@@ -1,0 +1,11 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Differometor: run official benchmarks",
+      "type": "shell",
+      "command": "bash tools/run_benchmarks.sh",
+      "problemMatcher": []
+    }
+  ]
+}

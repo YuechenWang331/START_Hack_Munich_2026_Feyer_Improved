@@ -11,3 +11,11 @@ benchmark*.svg
 build/
 dist/
 examples/results/
+bench-results.txt
+official*.json
+official*.png
+fast*.json
+fast*.png
+o0.*
+new*.json
+new*.png
