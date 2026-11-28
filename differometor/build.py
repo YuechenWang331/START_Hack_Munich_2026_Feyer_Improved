@@ -182,7 +182,13 @@ def _value_layout(matrix, *index_pairs, with_diagonal=False):
     of `index_pairs`, plus a function mapping (rows, cols) to slots in that list.
     """
     matrix = np.asarray(matrix)
-    nonzero_rows, nonzero_cols = np.nonzero(matrix)
+    if matrix.dtype == np.complex128 and matrix.flags.c_contiguous:
+        # Faster than np.nonzero on complex data: test the raw bits of both halves. (A -0.0
+        # would count as a stored position, which only adds an explicit zero to the pattern.)
+        bits = matrix.view(np.uint64).reshape(-1, 2)
+        nonzero_rows, nonzero_cols = np.divmod(np.flatnonzero(np.bitwise_or(bits[:, 0], bits[:, 1])), matrix.shape[1])
+    else:
+        nonzero_rows, nonzero_cols = np.nonzero(matrix)
     rows = [nonzero_rows]
     cols = [nonzero_cols]
     if with_diagonal:

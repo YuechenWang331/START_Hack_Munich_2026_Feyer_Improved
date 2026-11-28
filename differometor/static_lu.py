@@ -22,11 +22,20 @@ class SegmentSum:
 
     def __init__(self, index, size):
         index = np.asarray(index, dtype=np.int64)
-        self.order = np.argsort(index, kind="stable")
-        sorted_index = index[self.order]
-        self.targets, self.starts = np.unique(sorted_index, return_index=True)
+        if index.size and np.all(index[1:] >= index[:-1]):
+            self.order = np.arange(index.size)  # already sorted: no argsort needed
+            sorted_index = index
+        else:
+            self.order = np.argsort(index, kind="stable")
+            sorted_index = index[self.order]
+        if sorted_index.size:
+            self.starts = np.flatnonzero(np.r_[True, sorted_index[1:] != sorted_index[:-1]])
+            self.targets = sorted_index[self.starts]
+        else:
+            self.starts = self.targets = sorted_index
         self.size = size
         self.identity = sorted_index.size == size and np.array_equal(self.targets, np.arange(size))
+        self.sorted = bool(np.array_equal(self.order, np.arange(index.size)))
 
     def sum_only(self, values):
         """Sums over axis 0 per unique target, in the order of `self.targets`."""
@@ -37,7 +46,7 @@ class SegmentSum:
         if axis == 0:
             if values.shape[0] == 0:
                 return np.zeros((self.size,) + values.shape[1:], dtype=values.dtype)
-            sums = np.add.reduceat(values[self.order], self.starts, axis=0)
+            sums = np.add.reduceat(values if self.sorted else values[self.order], self.starts, axis=0)
             if self.identity:
                 return sums
             out = np.zeros((self.size,) + values.shape[1:], dtype=values.dtype)
